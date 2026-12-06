@@ -83,9 +83,9 @@ pub fn pack(refined: RefinedOutput, bytecode: bool) -> Result<PackedOutput, PkgE
             }
         }
 
-        push_blob_or_content(&mut stripes, &snap, &record, StoreKind::Blob);
-        push_blob_or_content(&mut stripes, &snap, &record, StoreKind::Content);
-        push_links(&mut stripes, &snap, &record)?;
+        push_blob_or_content(&mut stripes, &snap, &mut record, StoreKind::Blob);
+        push_blob_or_content(&mut stripes, &snap, &mut record, StoreKind::Content);
+        push_links(&mut stripes, &snap, &mut record)?;
         push_stat(&mut stripes, &snap, &record)?;
     }
 
@@ -107,7 +107,7 @@ fn has_any_store(record: &FileRecord) -> bool {
 fn push_blob_or_content(
     stripes: &mut Vec<Stripe>,
     snap: &str,
-    record: &FileRecord,
+    record: &mut FileRecord,
     store: StoreKind,
 ) {
     let enabled = match store {
@@ -119,7 +119,15 @@ fn push_blob_or_content(
         return;
     }
 
-    let (file, buffer) = if let Some(body) = record.body.clone() {
+    // The record is owned by `pack` and dropped after its stripes are built,
+    // so the body moves into the last stripe that needs it; it is only cloned
+    // when a record carries both a blob and a content store.
+    let body = if store == StoreKind::Blob && record.content {
+        record.body.clone()
+    } else {
+        record.body.take()
+    };
+    let (file, buffer) = if let Some(body) = body {
         (None, Some(body))
     } else {
         (Some(record.file.display().to_string()), None)
@@ -133,14 +141,17 @@ fn push_blob_or_content(
     });
 }
 
-fn push_links(stripes: &mut Vec<Stripe>, snap: &str, record: &FileRecord) -> Result<(), PkgError> {
+fn push_links(
+    stripes: &mut Vec<Stripe>,
+    snap: &str,
+    record: &mut FileRecord,
+) -> Result<(), PkgError> {
     if !record.links {
         return Ok(());
     }
 
-    let mut children = record.children.clone();
-    children.dedup();
-    let buffer = serde_json::to_vec(&children)
+    record.children.dedup();
+    let buffer = serde_json::to_vec(&record.children)
         .map_err(|error| PkgError::Pack(format!("links json failed for '{snap}': {error}")))?;
     stripes.push(Stripe {
         snap: snap.to_owned(),
