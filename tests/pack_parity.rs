@@ -52,10 +52,15 @@ fn packs_content_links_and_stat_stripes() -> Result<(), PkgError> {
         .and_then(|stripe| stripe.buffer.as_ref())
         .and_then(|buffer| std::str::from_utf8(buffer).ok())
         .ok_or_else(|| PkgError::Pack("test stat stripe missing".to_owned()))?;
-    assert!(stat_text.contains(r#""isFileValue":true"#));
-    assert!(stat_text.contains(r#""isDirectoryValue":false"#));
-    assert!(stat_text.contains(r#""isSocketValue":false"#));
-    assert!(stat_text.contains(r#""isSymbolicLinkValue":false"#));
+    // Compact `[flags,size,mode]`; flag 1 = regular file. The runtime prelude
+    // expands it to the upstream `isFileValue`/... object.
+    let stat: Vec<u64> = serde_json::from_str(stat_text)
+        .map_err(|error| PkgError::Pack(format!("stat stripe is not compact json: {error}")))?;
+    assert_eq!(stat.len(), 3);
+    assert_eq!(stat[0], 1);
+    let metadata = fs::metadata(fixture_dir.join("test-x-index.js"))
+        .map_err(|error| PkgError::Pack(error.to_string()))?;
+    assert_eq!(stat[1], metadata.len());
     Ok(())
 }
 

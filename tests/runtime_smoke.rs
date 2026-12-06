@@ -232,6 +232,90 @@ fn compression_fixture_runs_when_real_cache_is_configured() -> Result<(), Box<dy
     Ok(())
 }
 
+/// Duplicated dependency copies share payload stripes (content-addressed
+/// dedup), stat stripes use the compact `[flags,size,mode]` form and the VFS
+/// manifest is the compact `pkgVfs` expression; every copy must still read,
+/// list and stat exactly as before, with and without compression.
+#[test]
+fn duplicated_dependency_copies_run_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("pkg-rust-dedup-fixture-{}", std::process::id()));
+    let _ignored = fs::remove_dir_all(&fixture_dir);
+    let dep_package = r#"{"name":"dep","version":"2.0.0","main":"index.js"}"#;
+    for name in ["a", "b"] {
+        let package_dir = fixture_dir.join("node_modules").join(name);
+        let dep_dir = package_dir.join("node_modules/dep");
+        fs::create_dir_all(&dep_dir)?;
+        fs::write(
+            package_dir.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0","main":"index.js"}}"#),
+        )?;
+        fs::write(
+            package_dir.join("index.js"),
+            format!("module.exports = '{name}:' + require('dep').value;\n"),
+        )?;
+        fs::write(dep_dir.join("package.json"), dep_package)?;
+        fs::write(
+            dep_dir.join("index.js"),
+            "module.exports = require('./data.json');\n",
+        )?;
+        fs::write(dep_dir.join("data.json"), r#"{"value":"shared"}"#)?;
+    }
+    fs::write(
+        fixture_dir.join("package.json"),
+        r#"{"name":"dedup-app","version":"1.0.0","main":"index.js"}"#,
+    )?;
+    fs::write(
+        fixture_dir.join("index.js"),
+        r#"const fs = require('fs');
+const path = require('path');
+const out = [require('a'), require('b')];
+const dirs = ['a', 'b'].map((name) => path.join(__dirname, 'node_modules', name, 'node_modules', 'dep'));
+for (const dir of dirs) {
+  out.push(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version);
+  out.push(fs.readdirSync(dir).join(','));
+  const file = fs.statSync(path.join(dir, 'package.json'));
+  const folder = fs.lstatSync(dir);
+  out.push([file.isFile(), file.isDirectory(), file.isSymbolicLink(), file.size, typeof file.mode, folder.isFile(), folder.isDirectory()].join(':'));
+}
+out.push(Object.keys(fs.statSync(dirs[0])).join(','));
+fs.stat(path.join(dirs[1], 'package.json'), (error, stat) => {
+  out.push(error ? error.code : [stat.isFile(), stat.size].join(':'));
+  console.log(out.join('\n'));
+});
+"#,
+    )?;
+
+    let size = dep_package.len();
+    let copy = format!(
+        "2.0.0\ndata.json,index.js,package.json\ntrue:false:false:{size}:number:false:true\n"
+    );
+    let expected = format!(
+        "a:shared\nb:shared\n{copy}{copy}size,mode,blksize,blocks,dev,gid,ino,nlink,rdev,uid,atime,mtime,ctime,birthtime,atimeMs,mtimeMs,ctimeMs,birthtimeMs,isBlockDevice,isCharacterDevice,isFile,isDirectory,isSocket,isSymbolicLink,isFIFO\ntrue:{size}\n"
+    );
+    for (name, args) in [
+        ("dedup-none", &[][..]),
+        ("dedup-gzip", &["--compress", "GZip"][..]),
+    ] {
+        let Some(run) = package_and_run_real_fixture_with_options(
+            name,
+            &fixture_dir,
+            "index.js",
+            RealFixtureOptions {
+                package_args: args,
+                ..RealFixtureOptions::success()
+            },
+        )?
+        else {
+            break;
+        };
+        assert_eq!(String::from_utf8_lossy(&run.run.stdout), expected, "{name}");
+    }
+    fs::remove_dir_all(&fixture_dir)?;
+    Ok(())
+}
+
 #[test]
 fn mountpoint_fixtures_run_when_real_cache_is_configured() -> Result<(), Box<dyn std::error::Error>>
 {

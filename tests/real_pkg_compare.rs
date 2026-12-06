@@ -8,6 +8,30 @@ use std::process::{Command, Output};
 const DEFAULT_REAL_TARGET: &str = "node18-macos-x64";
 
 #[test]
+fn compact_vfs_keys_are_expanded_for_comparison() {
+    let image = concat!(
+        r#"xx(function pkgVfs(k,t){return v;})([0,"/snapshot",9,"/app",13,"/a.js",13,"/"#,
+        "\\u00e9",
+        r#".js"],[12,1,2])"#,
+        "\n,\n"
+    )
+    .as_bytes();
+    assert_eq!(
+        compact_vfs_keys(image),
+        [
+            "/snapshot",
+            "/snapshot/app",
+            "/snapshot/app/a.js",
+            "/snapshot/app/\u{e9}.js"
+        ]
+    );
+    assert!(
+        extract_snapshot_strings(image).contains("/snapshot/app/a.js"),
+        "front-coded keys must reach the comparison set"
+    );
+}
+
+#[test]
 fn compares_selected_fixtures_with_real_pkg_when_enabled() -> Result<(), Box<dyn std::error::Error>>
 {
     if std::env::var_os("PKG_RUST_REAL_PKG_COMPARE").is_none() {
@@ -226,6 +250,7 @@ fn extract_snapshot_strings(bytes: &[u8]) -> BTreeSet<String> {
         }
     }
     push_snapshot_string(&mut strings, &current);
+    strings.extend(compact_vfs_keys(bytes));
     strings
         .into_iter()
         .filter(|value| !value.contains("/snapshot/appname/node_modules/sharp"))
@@ -237,6 +262,48 @@ fn extract_snapshot_strings(bytes: &[u8]) -> BTreeSet<String> {
             })
         })
         .collect()
+}
+
+/// Keys of pkg-rust's compact `pkgVfs` manifest expression, which front-codes
+/// the paths upstream pkg writes in full: `k` alternates a shared UTF-16
+/// prefix length and the remaining key text.
+fn compact_vfs_keys(bytes: &[u8]) -> Vec<String> {
+    let marker = b"(function pkgVfs(";
+    let Some(start) = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+    else {
+        return Vec::new();
+    };
+    let call = b"})([";
+    let Some(args) = bytes[start..]
+        .windows(call.len())
+        .position(|window| window == call)
+        .map(|offset| start + offset + call.len() - 1)
+    else {
+        return Vec::new();
+    };
+    let Some(Ok(serde_json::Value::Array(items))) =
+        serde_json::Deserializer::from_slice(&bytes[args..])
+            .into_iter::<serde_json::Value>()
+            .next()
+    else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    let mut previous = Vec::<u16>::new();
+    for pair in items.chunks(2) {
+        let (Some(shared), Some(suffix)) = (
+            pair.first().and_then(serde_json::Value::as_u64),
+            pair.get(1).and_then(serde_json::Value::as_str),
+        ) else {
+            break;
+        };
+        previous.truncate(usize::try_from(shared).unwrap_or(usize::MAX));
+        previous.extend(suffix.encode_utf16());
+        keys.push(String::from_utf16_lossy(&previous));
+    }
+    keys
 }
 
 fn push_snapshot_string(strings: &mut BTreeSet<String>, bytes: &[u8]) {
