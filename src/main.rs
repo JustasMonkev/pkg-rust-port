@@ -1,9 +1,9 @@
 //! Command-line entrypoint for the Rust port of `pkg`.
 
-/// The walker and producer allocate heavily (swc ASTs, per-file buffers and
-/// path strings); mimalloc is markedly faster than glibc malloc for that mix.
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// DECISION: no custom global allocator. mimalloc trimmed walker CPU slightly
+// but made Brotli payload compression ~25% slower (the brotli crate allocates
+// large zeroed tables per stripe, which glibc serves from fresh zero pages),
+// and it adds a C build dependency to every npm target.
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
