@@ -627,7 +627,6 @@ enum PrefetchJob {
     Blob {
         file: PathBuf,
         patch: Option<Vec<PatchOp>>,
-        is_esm: bool,
     },
     Content(PathBuf),
 }
@@ -646,12 +645,8 @@ enum Prefetched {
 impl PrefetchJob {
     fn run(self) -> Prefetched {
         match self {
-            Self::Blob {
-                file,
-                patch,
-                is_esm,
-            } => {
-                let body = prepare_blob(&file, patch.as_deref(), is_esm);
+            Self::Blob { file, patch } => {
+                let body = prepare_blob(&file, patch.as_deref());
                 Prefetched::Blob {
                     file,
                     prepared: PreparedBlob { patch, body },
@@ -683,11 +678,7 @@ struct BlobBody {
 
 /// Read and analyze one blob. Pure in the file contents, so it may run on
 /// any thread ahead of the blob's FIFO turn.
-fn prepare_blob(
-    file: &Path,
-    patch: Option<&[PatchOp]>,
-    is_esm: bool,
-) -> Result<BlobBody, PkgError> {
+fn prepare_blob(file: &Path, patch: Option<&[PatchOp]>) -> Result<BlobBody, PkgError> {
     let mut body = read_to_string(file)?;
     if let Some(patch) = patch {
         apply_patch_ops(&mut body, patch);
@@ -698,7 +689,7 @@ fn prepare_blob(
     // yao-pkg walker: ESM blobs are transformed to CommonJS before
     // detection and bytecode compilation; transformed `.mjs` records are
     // marked so the packer renames their snapshots to `.js`.
-    if is_esm {
+    if crate::esm::is_esm_file(file) {
         let transform = crate::esm::transform_esm_to_cjs(&body, file);
         esm_warning = transform.warning;
         if transform.is_transformed {
@@ -838,12 +829,7 @@ impl WalkerState {
         let mut jobs = Vec::with_capacity(blob_files.len() + content_files.len());
         for file in blob_files {
             let patch = self.patches.get(&file).cloned();
-            let is_esm = self.fs.is_esm_file(&file);
-            jobs.push(PrefetchJob::Blob {
-                file,
-                patch,
-                is_esm,
-            });
+            jobs.push(PrefetchJob::Blob { file, patch });
         }
         jobs.extend(content_files.into_iter().map(PrefetchJob::Content));
 
@@ -1065,10 +1051,7 @@ impl WalkerState {
         let prepared = match self.blob_prefetch.remove(file) {
             // A patch registered after prefetching invalidates the result.
             Some(prepared) if prepared.patch.as_deref() == current_patch => prepared.body,
-            _ => {
-                let is_esm = self.fs.is_esm_file(file);
-                prepare_blob(file, current_patch, is_esm)
-            }
+            _ => prepare_blob(file, current_patch),
         };
         let BlobBody {
             body,

@@ -175,7 +175,7 @@ fn resolve_node_module(
     // CommonJS packages keep flowing through classic `main`/index resolution.
     if is_valid_package_name(request)
         && let Some(resolved) = resolve_with_exports(request, options, fs)
-        && fs.is_esm_file(&resolved.path)
+        && crate::esm::is_esm_file(&resolved.path)
     {
         return Some(resolved);
     }

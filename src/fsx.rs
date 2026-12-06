@@ -90,7 +90,6 @@ pub(crate) struct FsCache {
     stat: HashMap<OsString, Option<fs::Metadata>>,
     package_json: HashMap<OsString, Result<Arc<PackageJson>, String>>,
     json_value: HashMap<OsString, Option<Rc<serde_json::Value>>>,
-    esm_dir: HashMap<OsString, bool>,
     nearest_package_json: HashMap<OsString, Option<PathBuf>>,
 }
 
@@ -268,41 +267,6 @@ impl FsCache {
             .insert(directory.as_os_str().to_owned(), nearest.clone());
         nearest
     }
-
-    /// Memoized equivalent of `esm::is_esm_file`: `.mjs` is ESM, `.cjs` is
-    /// not, and `.js` follows the nearest `package.json` `"type"`.
-    pub(crate) fn is_esm_file(&mut self, path: &Path) -> bool {
-        match path.extension().and_then(|extension| extension.to_str()) {
-            Some("mjs") => true,
-            Some("js") => path
-                .parent()
-                .is_some_and(|directory| self.directory_is_esm(directory)),
-            _ => false,
-        }
-    }
-
-    fn directory_is_esm(&mut self, directory: &Path) -> bool {
-        if let Some(hit) = self.esm_dir.get(directory.as_os_str()) {
-            return *hit;
-        }
-        let package_json = directory.join("package.json");
-        let is_esm = if self.is_file(&package_json) {
-            self.json_value(&package_json)
-                .and_then(|json| {
-                    json.get("type")
-                        .and_then(|value| value.as_str())
-                        .map(|value| value == "module")
-                })
-                .unwrap_or(false)
-        } else {
-            directory
-                .parent()
-                .is_some_and(|parent| self.directory_is_esm(parent))
-        };
-        self.esm_dir
-            .insert(directory.as_os_str().to_owned(), is_esm);
-        is_esm
-    }
 }
 
 /// Absolute path made only of `/`-separated normal components: no `.`,
@@ -452,10 +416,6 @@ mod tests {
                 assert_eq!(cache.is_symlink(probe), probe.is_symlink(), "{probe:?}");
             }
         }
-        assert!(cache.is_esm_file(&root.join("link/sub/file.js")));
-        assert!(!cache.is_esm_file(&root.join("other.js")));
-        assert!(cache.is_esm_file(&root.join("x.mjs")));
-        assert!(!cache.is_esm_file(&root.join("real/sub/file.cjs")));
         assert_eq!(
             cache.nearest_package_json(&root.join("link/sub")),
             Some(root.join("link/package.json"))
