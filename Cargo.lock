@@ -1331,6 +1331,7 @@ dependencies = [
  "clap",
  "criterion",
  "flate2",
+ "rayon",
  "regex",
  "reqwest",
  "serde",
