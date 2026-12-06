@@ -233,6 +233,42 @@ fn compression_fixture_runs_when_real_cache_is_configured() -> Result<(), Box<dy
 }
 
 #[test]
+fn exclude_dev_files_fixture_runs_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    // One packaging only: the walker test covers the default (off) contents,
+    // and extra parallel packagings slow the timing-sensitive fs fixtures.
+    // `enable-source-maps` proves a dropped `.map` does not break startup.
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test/test-90-exclude-dev-files");
+    let Some(package_run) = package_and_run_real_fixture_with_options(
+        "exclude-dev-files",
+        &fixture_dir,
+        ".",
+        RealFixtureOptions {
+            package_args: &["--exclude-dev-files", "--options", "enable-source-maps"],
+            ..RealFixtureOptions::success()
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    assert!(
+        String::from_utf8_lossy(&package_run.package.stdout)
+            .contains("--exclude-dev-files drops dependency source maps")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&package_run.run.stdout),
+        "42 47\n\
+         package.json=true LICENSE=true lib/data.txt=true test/shared.js=true \
+         index.d.ts=false lib/index.js.map=false README.md=false CHANGELOG.md=false \
+         src/index.ts=false test/check.js=false docs/index.html=false\n\
+         notes.md=true\n\
+         runtime data\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn mountpoint_fixtures_run_when_real_cache_is_configured() -> Result<(), Box<dyn std::error::Error>>
 {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test");

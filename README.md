@@ -65,6 +65,45 @@ cargo run -- --options expose-gc,max-old-space-size=1024 ./index.js
 cargo run -- --compress gzip ./index.js
 ```
 
+## Excluding non-runtime dependency files
+
+Following upstream pkg, every file a dependency lists in its `package.json`
+`files` field is embedded, which often drags in TypeScript declarations,
+source maps, and docs. `--exclude-dev-files` (config: `"excludeDevFiles": true`;
+`--no-exclude-dev-files` overrides the config) is an opt-in, Rust-only switch
+that skips these files. There is no @yao-pkg/pkg equivalent; its `ignore`
+config globs remain available for anything else.
+
+Skipped, when a dependency (not the top-level project) pulls them in only
+through its `files` list:
+
+- TypeScript sources and declarations: `*.ts`, `*.cts`, `*.mts`, `*.tsx`
+  (incl. `*.d.ts`). Node does not run TypeScript under `node_modules`.
+- Source maps and build info: `*.map`, `*.tsbuildinfo`.
+- Markdown (`*.md`, `*.markdown`) and `CHANGELOG`/`CHANGES`/`HISTORY` files
+  that have no extension or end in `.txt`/`.rst`.
+- Anything under `test/`, `tests/`, `__tests__/`, `__mocks__/`, `example/`,
+  `examples/`, `docs/`, `.github/`, `.circleci/`, `.vscode/`, `.idea/`.
+- Editor/lint/CI dotfiles (`.eslintrc*`, `.prettierrc*`, `.editorconfig`,
+  `.npmignore`, `.gitignore`, `.travis.yml`, `.nycrc*`, `.mocharc*`, ...).
+
+Never skipped: files the walker reaches through `require`/`import` detection
+(even inside `test/`), `package.json` files, `.node` addons, license notices
+(`LICENSE`, `LICENCE`, `COPYING`, `NOTICE`; many licenses require them to
+ship with copies), pkg `assets`/`scripts` from any package's config or the
+dictionary, and the top-level project's own files (filter those with
+`ignore`). To keep a skipped file that a dependency reads at runtime, list it
+in the top-level `pkg.assets`. `--debug` prints how many files were skipped.
+
+Because dependency source maps are dropped, `--enable-source-maps` cannot map
+stack frames inside those dependencies (Node falls back to generated
+positions). pkg warns when `--options enable-source-maps` is baked together
+with this option, but it cannot detect `NODE_OPTIONS` set at runtime.
+
+On the reference app (Express, webpack, TypeScript, RxJS, axios, ~5k JS files)
+this saves 8.1 MB (6-7%) without compression and 1.9-2.3 MB (2%) with
+`--compress` (these text files compress well).
+
 ## Targets
 
 Targets use the original `pkg` shape:

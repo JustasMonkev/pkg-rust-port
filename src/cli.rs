@@ -138,12 +138,23 @@ struct Cli {
 
     #[arg(long = "no-sea", hide = true, overrides_with = "sea")]
     no_sea: bool,
+
+    /// drop non-runtime files (.ts/.d.ts, .map, .md, changelogs, test/example/docs dirs) that dependencies list in package.json "files"
+    #[arg(long = "exclude-dev-files", overrides_with = "no_exclude_dev_files")]
+    exclude_dev_files: bool,
+
+    #[arg(
+        long = "no-exclude-dev-files",
+        hide = true,
+        overrides_with = "exclude_dev_files"
+    )]
+    no_exclude_dev_files: bool,
 }
 
 /// Usage examples appended to the CLI help, mirroring the JS `help.ts` output.
 const CLI_EXAMPLES: &str = "\
 All build-shaping flags above (compress, fallback-to-source, public, public-packages,
-options, bytecode, native-build, no-dict, debug, signature, sea) can also be set in
+options, bytecode, native-build, no-dict, debug, signature, sea, exclude-dev-files) can also be set in
 the pkg config file (camelCase keys). CLI flags override config values.
 
 Examples:
@@ -223,6 +234,9 @@ pub struct PackagePlan {
     pub no_dictionary: Vec<String>,
     /// Top-level config `ignore` glob patterns.
     pub ignore: Vec<String>,
+    /// Whether to drop non-runtime files from dependency `files` lists
+    /// (`--exclude-dev-files`).
+    pub exclude_dev_files: bool,
     /// Command-line options baked into the executable.
     pub bakes: Vec<String>,
     /// Output artifacts in target order.
@@ -484,6 +498,11 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         flag_config.and_then(|pkg| pkg.sea),
         false,
     );
+    let exclude_dev_files = resolve_bool(
+        cli_bool(cli.exclude_dev_files, cli.no_exclude_dev_files),
+        flag_config.and_then(|pkg| pkg.exclude_dev_files),
+        false,
+    );
     // Simple SEA can still use flag-only config for a bare entry file (for
     // example `{ "sea": true, "targets": [...] }`). Only package input or
     // config that shapes bundled package contents needs the enhanced pipeline.
@@ -556,7 +575,7 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         reject_zstd_incapable_targets(&targets)?;
     }
     let outputs = plan_outputs(&output_base, &targets, auto_output, &entrypoint)?;
-    let bakes = options_raw
+    let bakes: Vec<String> = options_raw
         .unwrap_or_default()
         .split(',')
         .filter(|option| !option.is_empty())
@@ -567,6 +586,13 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
     let ignore = flag_config
         .map(|pkg| config_value_strings(&pkg.ignore))
         .unwrap_or_default();
+    if exclude_dev_files && bakes.iter().any(|bake| bake == "--enable-source-maps") {
+        notices.push(
+            "> Warning --exclude-dev-files drops dependency source maps (*.map), so \
+             --enable-source-maps cannot map stack frames inside those dependencies"
+                .to_owned(),
+        );
+    }
 
     Ok(PackagePlan {
         input,
@@ -587,6 +613,7 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         public_packages,
         no_dictionary,
         ignore,
+        exclude_dev_files,
         bakes,
         outputs,
         notices,

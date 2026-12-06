@@ -170,7 +170,8 @@ pub fn build_package_with_provider(
                 .with_public_toplevel(plan.public_toplevel)
                 .with_public_packages(plan.public_packages.clone())
                 .with_no_dictionary(plan.no_dictionary.clone())
-                .with_ignore(plan.ignore.clone()),
+                .with_ignore(plan.ignore.clone())
+                .with_exclude_dev_files(plan.exclude_dev_files),
         )?;
         let output_warnings = walked.warnings.clone();
         warnings.extend(output_warnings.clone());

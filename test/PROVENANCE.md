@@ -28,3 +28,6 @@ test-77 parity test to check dictionary/fixture consistency.
   referenced by a Windows-only, real-cache-gated smoke test but does not exist
   in the 5.8.1 tag. It is a minimal self-relaunch program written for this port,
   not an upstream copy.
+- `test/test-90-exclude-dev-files/` — written for this port. It covers the
+  Rust-only `--exclude-dev-files` option (walker and real runtime tests) with
+  two tiny hand-written dependencies under `node_modules/`.

@@ -651,6 +651,52 @@ fn pkgrc_discovery_resolves_flags_with_cli_precedence() -> Result<(), Box<dyn st
 }
 
 #[test]
+fn exclude_dev_files_resolves_from_cli_and_config() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_root =
+        std::env::temp_dir().join(format!("pkg-rust-exclude-dev-plan-{}", std::process::id()));
+    let _ignored = fs::remove_dir_all(&temp_root);
+    fs::create_dir_all(&temp_root)?;
+    fs::write(temp_root.join("app.js"), "console.log('ok');\n")?;
+    let plan_with = |extra: &[&str]| {
+        let mut args = vec![
+            OsString::from("--targets"),
+            OsString::from("node18-linux-x64"),
+            OsString::from("--output"),
+            OsString::from(temp_root.join("out").as_os_str()),
+        ];
+        args.extend(extra.iter().map(OsString::from));
+        args.push(OsString::from(temp_root.join("app.js").as_os_str()));
+        plan_package(args)
+    };
+    let source_map_warning = |plan: &pkg_rust::PackagePlan| {
+        plan.notices
+            .iter()
+            .any(|notice| notice.contains("--exclude-dev-files drops dependency source maps"))
+    };
+
+    // Off by default.
+    assert!(!plan_with(&[])?.exclude_dev_files);
+    let plan = plan_with(&["--exclude-dev-files"])?;
+    assert!(plan.exclude_dev_files);
+    assert!(!source_map_warning(&plan));
+    // Baking --enable-source-maps alongside the option warns.
+    let plan = plan_with(&["--exclude-dev-files", "--options", "enable-source-maps"])?;
+    assert!(source_map_warning(&plan));
+    assert!(!source_map_warning(&plan_with(&[
+        "--options",
+        "enable-source-maps"
+    ])?));
+
+    // Config key, overridable from the CLI.
+    fs::write(temp_root.join(".pkgrc"), r#"{"excludeDevFiles":true}"#)?;
+    assert!(plan_with(&[])?.exclude_dev_files);
+    assert!(!plan_with(&["--no-exclude-dev-files"])?.exclude_dev_files);
+
+    fs::remove_dir_all(temp_root)?;
+    Ok(())
+}
+
+#[test]
 fn explicit_bare_json_config_wraps_into_pkg_options() -> Result<(), Box<dyn std::error::Error>> {
     let temp_root =
         std::env::temp_dir().join(format!("pkg-rust-bare-config-plan-{}", std::process::id()));
