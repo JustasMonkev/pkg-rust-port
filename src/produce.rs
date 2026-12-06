@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use crate::common::{PathStyle, StoreKind, snapshotify};
 use crate::compress::Compression as PayloadCompression;
 use crate::error::PkgError;
-use crate::fabricate::{FabricateRequest, FabricatorPool, fabricate};
+use crate::fabricate::{FabricateRequest, FabricatorPool};
 use crate::pack::{PackedOutput, Stripe};
 use crate::walk::PackageWarning;
 
@@ -419,64 +419,80 @@ fn build_manifest_and_payload(
     fallback_to_source: bool,
     native_addons: &NativeAddonOptions,
 ) -> Result<(ProducerManifest, Vec<u8>, Vec<PackageWarning>), PkgError> {
-    // Reserve roughly the uncompressed size up front so the contiguous payload
-    // grows in one allocation instead of repeatedly as stripes are appended.
-    let payload_capacity = packed
-        .stripes
+    // Phase 1 (sequential): snapshotify paths and read stripe bytes in stripe
+    // order. Reading may run prebuild-install for native addons, so it keeps
+    // the sequential side-effect order and stops at the first read error,
+    // exactly as the one-pass loop did.
+    let mut jobs = Vec::with_capacity(packed.stripes.len());
+    let mut read_error = None;
+    for mut stripe in packed.stripes {
+        let snap = snapshotify(&stripe.snap, style);
+        match take_stripe_bytes(&mut stripe, native_addons) {
+            Ok(raw) => jobs.push(StripeJob {
+                snap,
+                store: stripe.store,
+                raw,
+            }),
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
+    }
+
+    // Phase 2 (parallel): fabricate bytecode and compress every stripe
+    // independently. Each stripe is compressed on its own, so the bytes are
+    // identical to sequential processing; only scheduling changes.
+    let fabricator_pool = FabricatorPool::new();
+    let context = StripeContext {
+        compression,
+        fabricator_path,
+        bakes,
+        fallback_to_source,
+        fabricator_pool: &fabricator_pool,
+    };
+    let outcomes = process_stripes(&jobs, &context);
+    // Dropping the pool shuts down every fabricator child.
+    drop(fabricator_pool);
+
+    // Phase 3 (sequential): assemble the payload, warnings and VFS in stripe
+    // order so offsets, path dictionary ids and warning order match the
+    // sequential producer. The first error in stripe order wins.
+    let mut checked = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        checked.push(outcome?);
+    }
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    let payload_capacity = checked
         .iter()
-        .filter_map(|stripe| stripe.buffer.as_ref().map(Vec::len))
+        .zip(&jobs)
+        .map(|(outcome, job)| outcome.stored_len(&job.raw))
         .sum();
     let mut payload = Vec::with_capacity(payload_capacity);
     let mut vfs: BTreeMap<String, BTreeMap<u8, PayloadPointer>> = BTreeMap::new();
     let mut path_dictionary = PathDictionary::default();
-    let mut fabricator_pool = FabricatorPool::new();
     let mut warnings = Vec::new();
-
-    for mut stripe in packed.stripes {
-        let snap = snapshotify(&stripe.snap, style);
-        let mut store = stripe.store;
-        // Move the stripe buffer out instead of cloning it.
-        let raw = take_stripe_bytes(&mut stripe, native_addons)?;
-        let bytes = if store == StoreKind::Blob {
-            // DECISION: fabricate bytecode only through the selected target
-            // binary. A request without an absolute executable fails closed in
-            // `fabricate`, so packaging never resolves a `node` shim through
-            // PATH; the failed stripe is recorded as a warning below.
-            let request = match fabricator_path {
-                Some(path) => FabricateRequest::new(&snap, &raw).with_executable(path),
-                None => FabricateRequest::new(&snap, &raw),
+    for (outcome, job) in checked.into_iter().zip(jobs) {
+        let (store, bytes) = match outcome {
+            StripeOutcome::Stored {
+                store,
+                bytes,
+                warning,
+            } => {
+                warnings.extend(warning);
+                (store, bytes)
             }
-            .with_bakes(bakes);
-            match fabricate(&mut fabricator_pool, request) {
-                Ok(bytes) => bytes,
-                Err(error) if fallback_to_source => {
-                    // JS producer: on fabrication failure with
-                    // --fallback-to-source, the stripe is shipped as plain
-                    // source under STORE_CONTENT instead of being skipped.
-                    warnings.push(PackageWarning::BytecodeFallbackToSource {
-                        snap: snap.clone(),
-                        message: error.to_string(),
-                    });
-                    store = StoreKind::Content;
-                    raw
-                }
-                Err(error) => {
-                    warnings.push(PackageWarning::BytecodeFabricationFailed {
-                        snap,
-                        message: error.to_string(),
-                    });
-                    continue;
-                }
+            StripeOutcome::Skipped { warning } => {
+                warnings.push(warning);
+                continue;
             }
-        } else {
-            raw
         };
-        // Compress (or copy) each stripe straight into the contiguous payload so
-        // no per-stripe intermediate buffer is allocated.
         let offset = payload.len() as u64;
-        append_payload(&mut payload, &bytes, compression)?;
+        payload.extend_from_slice(bytes.as_deref().unwrap_or(&job.raw));
         let size = payload.len() as u64 - offset;
-        let vfs_key = path_dictionary.make_key(compression, &snap);
+        let vfs_key = path_dictionary.make_key(compression, &job.snap);
         vfs.entry(vfs_key)
             .or_default()
             .insert(store.as_index(), PayloadPointer { offset, size });
@@ -820,6 +836,172 @@ fn take_stripe_bytes(
     fs::read(&selected_file).map_err(|source| PkgError::Io {
         path: selected_file.display().to_string(),
         source,
+    })
+}
+
+/// One stripe read into memory, ready to be fabricated and compressed.
+struct StripeJob {
+    snap: String,
+    store: StoreKind,
+    raw: Vec<u8>,
+}
+
+/// Settings shared by every stripe of one payload build.
+struct StripeContext<'a> {
+    compression: PayloadCompression,
+    fabricator_path: Option<&'a Path>,
+    bakes: &'a [String],
+    fallback_to_source: bool,
+    fabricator_pool: &'a FabricatorPool,
+}
+
+/// Result of fabricating and compressing one stripe.
+#[derive(Debug)]
+enum StripeOutcome {
+    /// The stripe is stored. `bytes` is `None` when the payload bytes are the
+    /// raw stripe bytes unchanged (no compression and no bytecode), which
+    /// avoids copying them twice.
+    Stored {
+        store: StoreKind,
+        bytes: Option<Vec<u8>>,
+        warning: Option<PackageWarning>,
+    },
+    /// Bytecode fabrication failed without fallback; the stripe is omitted.
+    Skipped { warning: PackageWarning },
+}
+
+impl StripeOutcome {
+    fn stored_len(&self, raw: &[u8]) -> usize {
+        match self {
+            Self::Stored { bytes, .. } => bytes.as_ref().map_or(raw.len(), Vec::len),
+            Self::Skipped { .. } => 0,
+        }
+    }
+}
+
+/// Fabricate and compress every job, returning outcomes in job order.
+///
+/// Work is spread across scoped worker threads that pull jobs largest-first
+/// (so one huge stripe, such as a bundled compiler, starts early instead of
+/// trailing the build). When there is nothing CPU-heavy to do, or only one
+/// core is available, jobs run inline on the calling thread.
+fn process_stripes(
+    jobs: &[StripeJob],
+    context: &StripeContext<'_>,
+) -> Vec<Result<StripeOutcome, PkgError>> {
+    let heavy = jobs
+        .iter()
+        .filter(|job| stripe_needs_work(job, context.compression))
+        .count();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(heavy);
+    if workers <= 1 {
+        return jobs
+            .iter()
+            .map(|job| process_stripe(job, context))
+            .collect();
+    }
+
+    let mut order = (0..jobs.len()).collect::<Vec<_>>();
+    // Stable sort: equal-sized jobs keep stripe order.
+    order.sort_by_key(|&index| std::cmp::Reverse(jobs[index].raw.len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut outcomes = Vec::with_capacity(jobs.len());
+    outcomes.resize_with(jobs.len(), || None);
+    std::thread::scope(|scope| {
+        let handles = (0..workers)
+            .map(|_worker| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&index) = order.get(slot) else {
+                            break;
+                        };
+                        done.push((index, process_stripe(&jobs[index], context)));
+                    }
+                    done
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            // A worker can only fail to join by panicking; its jobs are then
+            // left as `None` and reported as errors below.
+            if let Ok(done) = handle.join() {
+                for (index, outcome) in done {
+                    outcomes[index] = Some(outcome);
+                }
+            }
+        }
+    });
+    outcomes
+        .into_iter()
+        .zip(jobs)
+        .map(|(outcome, job)| {
+            outcome.unwrap_or_else(|| {
+                Err(PkgError::Pack(format!(
+                    "payload worker failed while processing '{}'",
+                    job.snap
+                )))
+            })
+        })
+        .collect()
+}
+
+fn stripe_needs_work(job: &StripeJob, compression: PayloadCompression) -> bool {
+    job.store == StoreKind::Blob || compression != PayloadCompression::None
+}
+
+fn process_stripe(job: &StripeJob, context: &StripeContext<'_>) -> Result<StripeOutcome, PkgError> {
+    let mut store = job.store;
+    let mut warning = None;
+    let mut fabricated = None;
+    if store == StoreKind::Blob {
+        // DECISION: fabricate bytecode only through the selected target
+        // binary. A request without an absolute executable fails closed in
+        // `fabricate`, so packaging never resolves a `node` shim through
+        // PATH; the failed stripe is recorded as a warning.
+        let request = match context.fabricator_path {
+            Some(path) => FabricateRequest::new(&job.snap, &job.raw).with_executable(path),
+            None => FabricateRequest::new(&job.snap, &job.raw),
+        }
+        .with_bakes(context.bakes);
+        match context.fabricator_pool.fabricate(request) {
+            Ok(bytes) => fabricated = Some(bytes),
+            Err(error) if context.fallback_to_source => {
+                // JS producer: on fabrication failure with
+                // --fallback-to-source, the stripe is shipped as plain
+                // source under STORE_CONTENT instead of being skipped.
+                warning = Some(PackageWarning::BytecodeFallbackToSource {
+                    snap: job.snap.clone(),
+                    message: error.to_string(),
+                });
+                store = StoreKind::Content;
+            }
+            Err(error) => {
+                return Ok(StripeOutcome::Skipped {
+                    warning: PackageWarning::BytecodeFabricationFailed {
+                        snap: job.snap.clone(),
+                        message: error.to_string(),
+                    },
+                });
+            }
+        }
+    }
+    let bytes = match context.compression {
+        PayloadCompression::None => fabricated,
+        compression => {
+            let input = fabricated.as_deref().unwrap_or(&job.raw);
+            let mut compressed = Vec::new();
+            append_payload(&mut compressed, input, compression)?;
+            Some(compressed)
+        }
+    };
+    Ok(StripeOutcome::Stored {
+        store,
+        bytes,
+        warning,
     })
 }
 
@@ -1295,6 +1477,151 @@ process.stdin.resume();
 
         fs::remove_dir_all(temp_dir)?;
         Ok(())
+    }
+
+    /// Mixed stripes: every third one is a blob, sizes vary so the
+    /// largest-first scheduling reorders work relative to stripe order.
+    fn mixed_stripes(count: usize) -> Vec<Stripe> {
+        (0..count)
+            .map(|index| Stripe {
+                snap: format!("/dir{}/file{index}.js", index % 5),
+                store: if index % 3 == 0 {
+                    StoreKind::Blob
+                } else {
+                    StoreKind::Content
+                },
+                file: None,
+                buffer: Some(
+                    format!("module.exports = {index};\n")
+                        .repeat(1 + (index * 37) % 200)
+                        .into_bytes(),
+                ),
+            })
+            .collect()
+    }
+
+    /// Payload bytes, VFS and warned snapshot paths, in stripe order.
+    type Layout = (
+        Vec<u8>,
+        BTreeMap<String, BTreeMap<u8, PayloadPointer>>,
+        Vec<String>,
+    );
+
+    /// Reference single-threaded layout: the producer before parallelism.
+    fn sequential_layout(
+        stripes: &[Stripe],
+        compression: PayloadCompression,
+        fallback_to_source: bool,
+    ) -> Result<Layout, PkgError> {
+        let mut payload = Vec::new();
+        let mut vfs: BTreeMap<String, BTreeMap<u8, PayloadPointer>> = BTreeMap::new();
+        let mut dictionary = PathDictionary::default();
+        let mut warned = Vec::new();
+        for stripe in stripes {
+            let snap = snapshotify(&stripe.snap, PathStyle::Posix);
+            let mut store = stripe.store;
+            if store == StoreKind::Blob {
+                warned.push(snap.clone());
+                if !fallback_to_source {
+                    continue;
+                }
+                store = StoreKind::Content;
+            }
+            let offset = payload.len() as u64;
+            append_payload(
+                &mut payload,
+                stripe.buffer.as_deref().unwrap_or_default(),
+                compression,
+            )?;
+            let size = payload.len() as u64 - offset;
+            vfs.entry(dictionary.make_key(compression, &snap))
+                .or_default()
+                .insert(store.as_index(), PayloadPointer { offset, size });
+        }
+        Ok((payload, vfs, warned))
+    }
+
+    #[test]
+    fn parallel_payload_matches_sequential_layout() -> Result<(), Box<dyn std::error::Error>> {
+        for compression in [
+            PayloadCompression::None,
+            PayloadCompression::Gzip,
+            PayloadCompression::Zstd,
+            PayloadCompression::Brotli,
+        ] {
+            for fallback_to_source in [false, true] {
+                let stripes = mixed_stripes(48);
+                let (expected_payload, expected_vfs, expected_warned) =
+                    sequential_layout(&stripes, compression, fallback_to_source)?;
+                // No fabricator path: every blob fails closed without spawning
+                // a process, exercising the warning and fallback paths.
+                let (manifest, payload, warnings) = build_manifest_and_payload(
+                    PackedOutput {
+                        entrypoint: "/dir0/file0.js".to_owned(),
+                        symlinks: BTreeMap::new(),
+                        stripes,
+                    },
+                    compression,
+                    PathStyle::Posix,
+                    None,
+                    &[],
+                    fallback_to_source,
+                    &NativeAddonOptions::default(),
+                )?;
+                assert_eq!(payload, expected_payload, "{compression:?}");
+                assert_eq!(manifest.payload_size, payload.len() as u64);
+                assert_eq!(manifest.vfs, expected_vfs, "{compression:?}");
+                let warned = warnings
+                    .iter()
+                    .map(|warning| match warning {
+                        PackageWarning::BytecodeFallbackToSource { snap, .. }
+                            if fallback_to_source =>
+                        {
+                            Ok(snap.clone())
+                        }
+                        PackageWarning::BytecodeFabricationFailed { snap, .. }
+                            if !fallback_to_source =>
+                        {
+                            Ok(snap.clone())
+                        }
+                        other => Err(PkgError::Pack(format!("unexpected warning {other:?}"))),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(warned, expected_warned);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn payload_read_error_is_reported_after_earlier_stripes() {
+        let mut stripes = mixed_stripes(6);
+        stripes.insert(
+            3,
+            Stripe {
+                snap: "/missing.js".to_owned(),
+                store: StoreKind::Content,
+                file: Some("/nonexistent/pkg-rust-missing-stripe.js".to_owned()),
+                buffer: None,
+            },
+        );
+        let result = build_manifest_and_payload(
+            PackedOutput {
+                entrypoint: "/dir0/file0.js".to_owned(),
+                symlinks: BTreeMap::new(),
+                stripes,
+            },
+            PayloadCompression::Gzip,
+            PathStyle::Posix,
+            None,
+            &[],
+            false,
+            &NativeAddonOptions::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(PkgError::Io { path, .. }) if path == "/nonexistent/pkg-rust-missing-stripe.js"
+        ));
     }
 
     #[cfg(unix)]
