@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use crate::config::PackageJson;
 use crate::error::PkgError;
-use crate::esm::is_esm_file;
+use crate::fsx::FsCache;
 
 /// Resolved module path plus package metadata consumed during resolution.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,26 +64,32 @@ pub fn resolve_module_with_metadata(
     request: &str,
     options: &ResolveOptions,
 ) -> Result<ResolvedModule, PkgError> {
-    if is_path_request(request) {
+    resolve_module_cached(request, options, &mut FsCache::default()).map_err(PkgError::Resolve)
+}
+
+/// [`resolve_module_with_metadata`] backed by a caller-owned probe memo.
+/// Errors carry the `PkgError::Resolve` message.
+pub(crate) fn resolve_module_cached(
+    request: &str,
+    options: &ResolveOptions,
+    fs: &mut FsCache,
+) -> Result<ResolvedModule, String> {
+    let resolved = if is_path_request(request) {
         let candidate = if Path::new(request).is_absolute() {
             PathBuf::from(request)
         } else {
             options.basedir.join(request)
         };
+        resolve_as_path(&candidate, options, fs)
+    } else {
+        resolve_node_module(request, options, fs)
+    };
 
-        return resolve_as_path(&candidate, options).ok_or_else(|| {
-            PkgError::Resolve(format!(
-                "Cannot find module '{request}' from '{}'",
-                options.basedir.display()
-            ))
-        });
-    }
-
-    resolve_node_module(request, options).ok_or_else(|| {
-        PkgError::Resolve(format!(
+    resolved.ok_or_else(|| {
+        format!(
             "Cannot find module '{request}' from '{}'",
             options.basedir.display()
-        ))
+        )
     })
 }
 
@@ -96,23 +101,31 @@ fn is_path_request(request: &str) -> bool {
         || request.starts_with("..\\")
 }
 
-fn resolve_as_path(candidate: &Path, options: &ResolveOptions) -> Option<ResolvedModule> {
-    resolve_as_file(candidate, options).or_else(|| resolve_as_directory(candidate, options))
+fn resolve_as_path(
+    candidate: &Path,
+    options: &ResolveOptions,
+    fs: &mut FsCache,
+) -> Option<ResolvedModule> {
+    resolve_as_file(candidate, options, fs).or_else(|| resolve_as_directory(candidate, options, fs))
 }
 
-fn resolve_as_file(candidate: &Path, options: &ResolveOptions) -> Option<ResolvedModule> {
-    if candidate.is_file() {
+fn resolve_as_file(
+    candidate: &Path,
+    options: &ResolveOptions,
+    fs: &mut FsCache,
+) -> Option<ResolvedModule> {
+    if fs.is_file(candidate) {
         return Some(ResolvedModule {
-            path: normalize(candidate),
+            path: normalize(candidate, fs),
             package_json: None,
         });
     }
 
     for extension in &options.extensions {
         let with_extension = PathBuf::from(format!("{}{}", candidate.display(), extension));
-        if with_extension.is_file() {
+        if fs.is_file(&with_extension) {
             return Some(ResolvedModule {
-                path: normalize(&with_extension),
+                path: normalize(&with_extension, fs),
                 package_json: None,
             });
         }
@@ -121,45 +134,60 @@ fn resolve_as_file(candidate: &Path, options: &ResolveOptions) -> Option<Resolve
     None
 }
 
-fn resolve_as_directory(candidate: &Path, options: &ResolveOptions) -> Option<ResolvedModule> {
-    if !candidate.is_dir() {
+fn resolve_as_directory(
+    candidate: &Path,
+    options: &ResolveOptions,
+    fs: &mut FsCache,
+) -> Option<ResolvedModule> {
+    if !fs.is_dir(candidate) {
         return None;
     }
 
     let package_path = candidate.join("package.json");
-    if package_path.is_file()
-        && let Some(main) = package_main(&package_path)
-        && let Some(mut resolved) = resolve_as_file(&candidate.join(&main), options)
-            .or_else(|| resolve_as_file(&candidate.join(main).join("index"), options))
+    if fs.is_file(&package_path)
+        && let Some(main) = package_main(&package_path, fs)
+        && let Some(mut resolved) = resolve_as_file(&candidate.join(&main), options, fs)
+            .or_else(|| resolve_as_file(&candidate.join(main).join("index"), options, fs))
     {
-        resolved.package_json = Some(normalize(&package_path));
+        resolved.package_json = Some(normalize(&package_path, fs));
         return Some(resolved);
     }
 
-    resolve_as_file(&candidate.join("index"), options)
+    resolve_as_file(&candidate.join("index"), options, fs)
 }
 
-fn package_main(package_path: &Path) -> Option<String> {
-    let body = std::fs::read_to_string(package_path).ok()?;
-    PackageJson::parse(&body)
+fn package_main(package_path: &Path, fs: &mut FsCache) -> Option<String> {
+    fs.package_json(package_path)
+        .ok()?
         .ok()?
         .main
+        .clone()
         .filter(|main| !main.is_empty())
 }
 
-fn resolve_node_module(request: &str, options: &ResolveOptions) -> Option<ResolvedModule> {
+fn resolve_node_module(
+    request: &str,
+    options: &ResolveOptions,
+    fs: &mut FsCache,
+) -> Option<ResolvedModule> {
     // JS `follow`: bare specifiers try exports-field (ESM-style) resolution
     // first, but the result is only used when it lands on an actual ESM file;
     // CommonJS packages keep flowing through classic `main`/index resolution.
     if is_valid_package_name(request)
-        && let Some(resolved) = resolve_with_exports(request, options)
-        && is_esm_file(&resolved.path)
+        && let Some(resolved) = resolve_with_exports(request, options, fs)
+        && fs.is_esm_file(&resolved.path)
     {
         return Some(resolved);
     }
     for directory in options.basedir.ancestors() {
-        let candidate = directory.join("node_modules").join(request);
-        if let Some(resolved) = resolve_as_path(&candidate, options) {
+        let node_modules = directory.join("node_modules");
+        // Nothing beneath a missing or non-directory `node_modules` can
+        // resolve, so skip the per-extension probes outright.
+        if !fs.is_dir(&node_modules) {
+            continue;
+        }
+        let candidate = node_modules.join(request);
+        if let Some(resolved) = resolve_as_path(&candidate, options, fs) {
             return Some(resolved);
         }
     }
@@ -212,28 +240,31 @@ fn split_specifier(specifier: &str) -> Option<(String, String)> {
 /// Resolve a bare specifier through the target package's `exports` field,
 /// trying the `require` condition first and falling back to `import` for
 /// ESM-only packages (JS `resolveWithExports`).
-fn resolve_with_exports(request: &str, options: &ResolveOptions) -> Option<ResolvedModule> {
+fn resolve_with_exports(
+    request: &str,
+    options: &ResolveOptions,
+    fs: &mut FsCache,
+) -> Option<ResolvedModule> {
     let (package_name, subpath) = split_specifier(request)?;
     for directory in options.basedir.ancestors() {
         let package_json = directory
             .join("node_modules")
             .join(&package_name)
             .join("package.json");
-        if !package_json.is_file() {
+        if !fs.is_file(&package_json) {
             continue;
         }
-        let body = std::fs::read_to_string(&package_json).ok()?;
-        let json: serde_json::Value = serde_json::from_str(&body).ok()?;
+        let json = fs.json_value(&package_json)?;
         let exports = json.get("exports")?;
         let package_root = package_json.parent()?;
         for condition in ["require", "import"] {
             if let Some(target) = resolve_exports_subpath(exports, &subpath, condition)
                 && let Some(full) = resolve_exports_target_path(package_root, &target)
-                && full.is_file()
+                && fs.is_file(&full)
             {
                 return Some(ResolvedModule {
-                    path: normalize(&full),
-                    package_json: Some(normalize(&package_json)),
+                    path: normalize(&full, fs),
+                    package_json: Some(normalize(&package_json, fs)),
                 });
             }
         }
@@ -263,34 +294,34 @@ pub(crate) fn esm_only_import_resolution(request: &str, basedir: &Path) -> Optio
         return None;
     }
     let (package_name, subpath) = split_specifier(request)?;
+    let fs = &mut FsCache::default();
     for directory in basedir.ancestors() {
         let package_json = directory
             .join("node_modules")
             .join(&package_name)
             .join("package.json");
-        if !package_json.is_file() {
+        if !fs.is_file(&package_json) {
             continue;
         }
-        let body = std::fs::read_to_string(&package_json).ok()?;
-        let json: serde_json::Value = serde_json::from_str(&body).ok()?;
+        let json = fs.json_value(&package_json)?;
         let exports = json.get("exports")?;
         let package_root = package_json.parent()?;
         if let Some(target) = resolve_exports_subpath(exports, &subpath, "require")
             && let Some(full) = resolve_exports_target_path(package_root, &target)
-            && full.is_file()
+            && fs.is_file(&full)
         {
             if full.extension().and_then(|extension| extension.to_str()) == Some("mjs") {
-                return Some(normalize(&full));
+                return Some(normalize(&full, fs));
             }
             return None;
         }
         let target = resolve_exports_subpath(exports, &subpath, "import")?;
         let full = resolve_exports_target_path(package_root, &target)?;
-        if !full.is_file() {
+        if !fs.is_file(&full) {
             return None;
         }
-        let full = normalize(&full);
-        if !is_esm_file(&full) {
+        let full = normalize(&full, fs);
+        if !crate::esm::is_esm_file(&full) {
             return None;
         }
         return Some(full);
@@ -383,6 +414,6 @@ fn resolve_exports_target_path(package_root: &Path, target: &str) -> Option<Path
     Some(package_root.join(relative_path))
 }
 
-fn normalize(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+fn normalize(path: &Path, fs: &mut FsCache) -> PathBuf {
+    fs.canonicalize(path).unwrap_or_else(|| path.to_path_buf())
 }
