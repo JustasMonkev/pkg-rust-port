@@ -1,5 +1,10 @@
 //! Command-line entrypoint for the Rust port of `pkg`.
 
+/// The walker and producer allocate heavily (swc ASTs, per-file buffers and
+/// path strings); mimalloc is markedly faster than glibc malloc for that mix.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if let Err(error) = run().await {

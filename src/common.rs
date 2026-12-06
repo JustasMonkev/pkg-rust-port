@@ -170,10 +170,10 @@ pub fn retrieve_denominator(files: &[&str], style: PathStyle) -> usize {
     }
 
     let sep = style.separator();
-    let mut common = format!("{}{}", without_node_modules(files[0], sep), sep);
+    let needle = format!("{sep}node_modules{sep}");
+    let mut common = format!("{}{}", without_node_modules(files[0], &needle), sep);
     for file in &files[1..] {
-        let next = format!("{}{}", without_node_modules(file, sep), sep);
-        let len = longest_common_prefix_len(&common, &next);
+        let len = longest_common_prefix_len(&common, without_node_modules(file, &needle), sep);
         common.truncate(len);
     }
 
@@ -316,9 +316,12 @@ fn snapshotify_windows(input: &str) -> String {
     file
 }
 
-fn longest_common_prefix_len(left: &str, right: &str) -> usize {
+/// Length in bytes of the common prefix of `left` and `right` followed by
+/// `sep`, without allocating the joined right-hand string.
+fn longest_common_prefix_len(left: &str, right: &str, sep: char) -> usize {
     let mut len = 0;
-    for (left_char, right_char) in left.chars().zip(right.chars()) {
+    let right = right.chars().chain(std::iter::once(sep));
+    for (left_char, right_char) in left.chars().zip(right) {
         if left_char != right_char {
             break;
         }
@@ -327,9 +330,8 @@ fn longest_common_prefix_len(left: &str, right: &str) -> usize {
     len
 }
 
-fn without_node_modules(file: &str, sep: char) -> &str {
-    let needle = format!("{sep}node_modules{sep}");
-    file.split_once(&needle)
+fn without_node_modules<'a>(file: &'a str, needle: &str) -> &'a str {
+    file.split_once(needle)
         .map_or(file, |(before, _after)| before)
 }
 

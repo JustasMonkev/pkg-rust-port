@@ -11,6 +11,7 @@ anyhow = "1.0"
 brotli = "8.0.2"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.1.9"
+mimalloc = { version = "0.1", default-features = false }
 rayon = "1"
 regex = "1.12.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
@@ -63,3 +64,8 @@ unimplemented = "deny"
 
 [profile.release]
 strip = "symbols"
+# Fat LTO + a single codegen unit measured ~2-3% less CPU end-to-end on a
+# 5k-file app (and a ~19% smaller binary) at the cost of ~70s extra per
+# incremental release build. Tests build in debug and are unaffected.
+lto = "fat"
+codegen-units = 1
