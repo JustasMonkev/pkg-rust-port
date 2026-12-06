@@ -83,6 +83,17 @@ struct Cli {
     #[arg(long = "public-packages", value_name = "public-packages")]
     public_packages: Option<String>,
 
+    /// files that already ship source (public packages) skip their duplicate bytecode
+    #[arg(long = "public-source-only", overrides_with = "no_public_source_only")]
+    public_source_only: bool,
+
+    #[arg(
+        long = "no-public-source-only",
+        hide = true,
+        overrides_with = "public_source_only"
+    )]
+    no_public_source_only: bool,
+
     /// skip bytecode generation and include source files as plain js
     #[arg(long = "no-bytecode", overrides_with = "bytecode")]
     no_bytecode: bool,
@@ -143,8 +154,8 @@ struct Cli {
 /// Usage examples appended to the CLI help, mirroring the JS `help.ts` output.
 const CLI_EXAMPLES: &str = "\
 All build-shaping flags above (compress, fallback-to-source, public, public-packages,
-options, bytecode, native-build, no-dict, debug, signature, sea) can also be set in
-the pkg config file (camelCase keys). CLI flags override config values.
+public-source-only, options, bytecode, native-build, no-dict, debug, signature, sea) can
+also be set in the pkg config file (camelCase keys). CLI flags override config values.
 
 Examples:
 
@@ -219,6 +230,9 @@ pub struct PackagePlan {
     pub public_toplevel: bool,
     /// Dependency package names whose JavaScript source should be disclosed.
     pub public_packages: Vec<String>,
+    /// Whether files that already ship source (public and dictionary
+    /// packages, dependency `files` entries) skip their duplicate bytecode.
+    pub public_source_only: bool,
     /// Built-in dictionary module filenames disabled for this package build.
     pub no_dictionary: Vec<String>,
     /// Top-level config `ignore` glob patterns.
@@ -497,6 +511,11 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         flag_config.and_then(|pkg| pkg.public),
         false,
     );
+    let public_source_only = resolve_bool(
+        cli_bool(cli.public_source_only, cli.no_public_source_only),
+        flag_config.and_then(|pkg| pkg.public_source_only),
+        false,
+    );
     let sea = resolve_bool(
         cli_bool(cli.sea, cli.no_sea),
         flag_config.and_then(|pkg| pkg.sea),
@@ -603,6 +622,7 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         sea_enhanced,
         public_toplevel,
         public_packages,
+        public_source_only,
         no_dictionary,
         ignore,
         bakes,

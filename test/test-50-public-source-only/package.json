@@ -1,0 +1,9 @@
+{
+  "name": "public-source-only-app",
+  "private": true,
+  "main": "test-x-index.js",
+  "dependencies": {
+    "filesdep": "*",
+    "pubdep": "*"
+  }
+}

@@ -169,6 +169,7 @@ pub fn build_package_with_provider(
                 .with_root(&plan.root)
                 .with_public_toplevel(plan.public_toplevel)
                 .with_public_packages(plan.public_packages.clone())
+                .with_public_source_only(plan.public_source_only)
                 .with_no_dictionary(plan.no_dictionary.clone())
                 .with_ignore(plan.ignore.clone()),
         )?;

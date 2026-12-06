@@ -52,6 +52,7 @@ Common options:
     --out-path <path>        output directory for multiple targets
     --options <options>      comma-separated Node/V8 options to bake into output
     --no-bytecode            skip bytecode payloads when source content is available
+    --public-source-only     drop bytecode for files that already ship their source
 -C, --compress <algorithm>   none, gzip, or brotli
 ```
 
@@ -64,6 +65,41 @@ cargo run -- --target node18-linux,node18-macos,node18-win ./index.js
 cargo run -- --options expose-gc,max-old-space-size=1024 ./index.js
 cargo run -- --compress gzip ./index.js
 ```
+
+### Source-only public packages (`--public-source-only`)
+
+Like upstream pkg, by default a JavaScript file whose source is disclosed
+anyway is stored twice: as source and as V8 bytecode. That covers public
+(permissively licensed) packages, packages with a built-in or custom
+dictionary entry, and JavaScript listed in a dependency's `package.json`
+`files`. At runtime the bytecode is used to load the module faster. The
+source is what `Function.prototype.toString`, `fs.readFileSync(__filename)`
+and error source lines see, and V8 falls back to it if it rejects the
+bytecode cache.
+
+`--public-source-only` (config key `"publicSourceOnly": true`; it is off by
+default, and `--no-public-source-only` overrides the config) keeps only the
+source for those files, exactly as `--no-bytecode` would ship them. Files
+shipped as bytecode only (your private code) still get bytecode, so no
+extra source is disclosed. Runtime behavior stays the same. The tradeoff is
+startup time, because the modules are compiled from source.
+
+Measured on a 172-package app (node22-linux-x64):
+
+| build | default | `--public-source-only` |
+| --- | ---: | ---: |
+| uncompressed | 133.9 MB | 111.6 MB (-16.6%) |
+| `-C gzip` | 95.1 MB | 84.5 MB (-11.2%) |
+| `-C zstd` | 95.6 MB | 84.9 MB (-11.2%) |
+| `-C brotli` | 91.8 MB | 82.8 MB (-9.9%) |
+| startup CPU, app loading express, lodash, moment, typescript, axios and rxjs | ~283 ms | ~313-330 ms (+10-17%) |
+
+The reverse (bytecode only for public packages) is not offered. A
+bytecode-only module loses `Function.prototype.toString` source, the line
+numbers in its error stacks, and reads of its own file (which return
+`source-code-not-available`). It also cannot recover when V8 rejects the
+bytecode cache. And it would save less once compressed, because source
+compresses about twice as well as bytecode.
 
 ## Targets
 
