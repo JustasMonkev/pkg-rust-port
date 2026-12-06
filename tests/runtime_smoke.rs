@@ -196,6 +196,48 @@ fn promisify_fixture_runs_when_real_cache_is_configured() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn public_source_only_fixture_runs_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test/test-50-public-source-only");
+    let expected = Command::new("node")
+        .current_dir(&fixture_dir)
+        .arg("test-x-index.js")
+        .output()?;
+    assert!(
+        expected.status.success(),
+        "node oracle failed: {}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    // Default layout (public/`files` sources next to bytecode) and the
+    // source-only layout must both match plain node: Function.toString,
+    // error line numbers and fs reads of the module's own file.
+    for (name, package_args) in [
+        ("public-source-only-default", &[][..]),
+        ("public-source-only", &["--public-source-only"][..]),
+    ] {
+        let Some(package_run) = package_and_run_real_fixture_with_options(
+            name,
+            &fixture_dir,
+            "test-x-index.js",
+            RealFixtureOptions {
+                package_args,
+                ..RealFixtureOptions::success()
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&package_run.run.stdout),
+            String::from_utf8_lossy(&expected.stdout),
+            "{name} stdout differs from node"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn compression_fixture_runs_when_real_cache_is_configured() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture_dir =

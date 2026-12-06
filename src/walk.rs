@@ -161,6 +161,10 @@ pub struct WalkerParams {
     /// CI dotfiles) that dependency packages pull in only through their
     /// `package.json` `files` list (`--exclude-dev-files`).
     pub exclude_dev_files: bool,
+    /// Ship JavaScript whose source is disclosed anyway (public and
+    /// dictionary packages, dependency `files` entries) as source only,
+    /// without a duplicate bytecode blob.
+    pub public_source_only: bool,
 }
 
 impl WalkerParams {
@@ -280,6 +284,26 @@ impl WalkerParams {
     #[must_use]
     pub fn with_exclude_dev_files(mut self, exclude: bool) -> Self {
         self.exclude_dev_files = exclude;
+        self
+    }
+
+    /// Ship files that would get both source and bytecode as source only.
+    ///
+    /// Public packages, packages with a dictionary entry and JavaScript
+    /// listed in a dependency's `files` disclose their source next to the V8
+    /// bytecode by default. With this option such files keep only the source
+    /// (`STORE_CONTENT`), exactly as `--no-bytecode` would ship them; files
+    /// shipped as bytecode only (private code) keep their bytecode.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let params = pkg_rust::WalkerParams::new().with_public_source_only(true);
+    /// assert!(params.public_source_only);
+    /// ```
+    #[must_use]
+    pub fn with_public_source_only(mut self, source_only: bool) -> Self {
+        self.public_source_only = source_only;
         self
     }
 }
@@ -653,6 +677,8 @@ struct WalkerState {
     pool: Option<rayon::ThreadPool>,
     /// Whether to prefetch at all (disabled only by parity tests).
     prefetch: bool,
+    /// `--public-source-only`: drop bytecode from files that ship source.
+    public_source_only: bool,
 }
 
 /// Stack size for prefetch workers, matching a typical main-thread stack so
@@ -779,6 +805,7 @@ impl WalkerState {
             content_prefetch: HashMap::new(),
             pool: None,
             prefetch: true,
+            public_source_only: false,
         }
     }
 
@@ -806,7 +833,24 @@ impl WalkerState {
                 .warnings
                 .push(PackageWarning::ExcludedDevFiles { count, bytes });
         }
+        if self.public_source_only {
+            self.drop_duplicate_bytecode();
+        }
         Ok(self.output)
+    }
+
+    /// `--public-source-only`: files that ship both their source and their
+    /// bytecode keep only the source. The blob step still ran for them
+    /// (patches, BOM/shebang stripping, ESM transform and dependency
+    /// detection happen there, and its body is the one the content store
+    /// ships), so only the bytecode store is dropped, as `--no-bytecode`
+    /// does in the packer. Bytecode-only files are untouched.
+    fn drop_duplicate_bytecode(&mut self) {
+        for record in self.output.records.values_mut() {
+            if record.blob && record.content {
+                record.blob = false;
+            }
+        }
     }
 
     /// Whether a blob task for `file` would read and analyze its body.
@@ -1579,6 +1623,7 @@ fn walk_with_prefetch(
     );
     state.prefetch = prefetch;
     state.exclude_dev_files = exclude_dev_files;
+    state.public_source_only = params.public_source_only;
     state.append(entrypoint, StoreKind::Blob, marker.clone());
     if let Some(addition) = addition {
         let addition = canonicalize_or_self(&mut state.fs, &addition);

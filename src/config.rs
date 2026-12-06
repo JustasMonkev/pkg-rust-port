@@ -184,6 +184,8 @@ pub struct PkgConfig {
     pub sea: Option<bool>,
     /// Config-file equivalent of `--public-packages`.
     pub public_packages: Option<StringOrList>,
+    /// Config-file equivalent of `--public-source-only`.
+    pub public_source_only: Option<bool>,
     /// Config-file equivalent of `--no-dict` (as `noDictionary`).
     pub no_dictionary: Option<StringOrList>,
     /// Config-file equivalent of `--options` (baked v8 options).
