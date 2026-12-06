@@ -53,7 +53,8 @@ Common options:
     --options <options>      comma-separated Node/V8 options to bake into output
     --no-bytecode            skip bytecode payloads when source content is available
     --public-source-only     drop bytecode for files that already ship their source
--C, --compress <algorithm>   none, gzip, or brotli
+-C, --compress <algorithm>   none, gzip, brotli, or zstd
+    --compress-level <level>  compression level for --compress (see below)
 ```
 
 Examples:
@@ -64,6 +65,7 @@ cargo run -- --target node18-linux-x64 ./index.js
 cargo run -- --target node18-linux,node18-macos,node18-win ./index.js
 cargo run -- --options expose-gc,max-old-space-size=1024 ./index.js
 cargo run -- --compress gzip ./index.js
+cargo run -- --compress zstd --compress-level 19 ./index.js
 ```
 
 ## Excluding non-runtime dependency files
@@ -139,6 +141,36 @@ numbers in its error stacks, and reads of its own file (which return
 `source-code-not-available`). It also cannot recover when V8 rejects the
 bytecode cache. And it would save less once compressed, because source
 compresses about twice as well as bytecode.
+
+## Compression levels (`--compress-level`)
+
+`--compress-level <n>` (config key `compressLevel`) sets the encoder level
+for every payload stripe. It only changes the payload size and how long
+packaging takes. The produced executable decodes the same way, with the
+target Node's built-in zlib. Zstd stripes record their size, so even level 22
+stays inside Node's default Zstd window limit. pkg rejects a level given
+without `--compress` or outside the algorithm's range. A config level is
+ignored when `--compress None` turns compression off.
+
+| Algorithm | Range | Default |
+| --- | --- | --- |
+| GZip | 1-9 | 6 |
+| Brotli | 0-11 | 11 |
+| Zstd | 1-22 | 3 |
+
+Measured on a 172-package app with 59 MB of payload stripes, on 4 shared
+cores: compressed payload size and end-to-end packaging time. Packaging
+without compression took 1.5 s.
+
+| Setting | Payload | Packaging time |
+| --- | --- | --- |
+| GZip 6 (default) / 9 | 20.4 / 20.3 MB | 2.3 / 2.9 s |
+| Zstd 3 (default) / 6 / 9 / 12 / 19 | 20.8 / 19.7 / 19.5 / 19.3 / 18.5 MB | 1.6 / 1.6 / 1.8 / 2.3 / 7.5 s |
+| Brotli 5 / 9 / 10 / 11 (default) | 18.9 / 18.5 / 17.5 / 17.1 MB | 2.3 / 13.6 / 26 / 52 s |
+
+Zstd 6 is about 1 MB smaller than the default at no measurable extra time.
+Brotli 5 comes close to Zstd 19 in size and is much faster. Brotli 11
+gives the smallest output but takes most of the build time.
 
 ## Targets
 

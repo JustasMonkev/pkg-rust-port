@@ -170,6 +170,8 @@ pub struct PkgConfig {
     pub debug: Option<bool>,
     /// Config-file equivalent of `--compress`.
     pub compress: Option<String>,
+    /// Config-file equivalent of `--compress-level`.
+    pub compress_level: Option<u32>,
     /// Config-file equivalent of `--no-bytecode` (as `bytecode: false`).
     pub bytecode: Option<bool>,
     /// Config-file equivalent of `--no-native-build` (as `nativeBuild: false`).

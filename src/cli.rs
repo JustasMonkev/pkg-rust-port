@@ -143,6 +143,10 @@ struct Cli {
     #[arg(short = 'C', long = "compress", value_name = "compress")]
     compress: Option<String>,
 
+    /// compression level for --compress: GZip 1-9 (default 6), Brotli 0-11 (default 11), Zstd 1-22 (default 3)
+    #[arg(long = "compress-level", value_name = "level")]
+    compress_level: Option<u32>,
+
     /// (Experimental) compile given file using node's SEA feature. Requires node v22.0.0 or higher on the build host
     #[arg(long = "sea", overrides_with = "no_sea")]
     sea: bool,
@@ -164,9 +168,9 @@ struct Cli {
 
 /// Usage examples appended to the CLI help, mirroring the JS `help.ts` output.
 const CLI_EXAMPLES: &str = "\
-All build-shaping flags above (compress, fallback-to-source, public, public-packages,
-public-source-only, options, bytecode, native-build, no-dict, debug, signature, sea,
-exclude-dev-files) can also be set in the pkg config file (camelCase keys).
+All build-shaping flags above (compress, compress-level, fallback-to-source, public,
+public-packages, public-source-only, options, bytecode, native-build, no-dict, debug,
+signature, sea, exclude-dev-files) can also be set in the pkg config file (camelCase keys).
 CLI flags override config values.
 
 Examples:
@@ -191,6 +195,8 @@ Examples:
   $ pkg --compress GZip index.js
 – reduce size further with Zstd (Node.js >= 22.15 required at runtime)
   $ pkg --compress Zstd index.js
+– trade build time for a smaller payload with a higher compression level
+  $ pkg --compress Zstd --compress-level 19 index.js
 – compile the file using node's SEA feature (native injection currently supports Linux targets)
   $ pkg --sea -t node22-linux index.js";
 
@@ -222,6 +228,9 @@ pub struct PackagePlan {
     pub snapshot_base: PathBuf,
     /// Compression algorithm requested for payload stripes.
     pub compression: Compression,
+    /// Explicit compression level (validated against `compression`); `None`
+    /// uses the algorithm's default level.
+    pub compression_level: Option<u32>,
     /// Whether debug diagnostics are enabled (CLI flag or config).
     pub debug: bool,
     /// Whether bytecode generation is enabled.
@@ -496,6 +505,17 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         .unwrap_or_else(|| "none".to_owned())
         .parse::<Compression>()
         .map_err(|error| PkgError::Cli(error.to_string()))?;
+    // A config `compressLevel` is ignored when compression ends up disabled
+    // (for example `--compress None` overriding the config); an explicit
+    // `--compress-level` without compression is rejected below.
+    let compression_level = cli.compress_level.or_else(|| {
+        flag_config
+            .and_then(|pkg| pkg.compress_level)
+            .filter(|_| compression != Compression::None)
+    });
+    compression
+        .resolve_level(compression_level)
+        .map_err(|error| PkgError::Cli(error.to_string()))?;
     let debug = resolve_bool(
         cli_bool(cli.debug, cli.no_debug),
         flag_config.and_then(|pkg| pkg.debug),
@@ -640,6 +660,7 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         root,
         snapshot_base,
         compression,
+        compression_level,
         debug,
         bytecode,
         native_build,

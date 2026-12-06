@@ -344,6 +344,74 @@ fn zstd_compression_plans_for_node_22_15_capable_targets() -> Result<(), Box<dyn
 }
 
 #[test]
+fn compress_level_resolves_cli_over_config_and_is_validated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_root = std::env::temp_dir().join(format!(
+        "pkg-rust-compress-level-plan-{}",
+        std::process::id()
+    ));
+    let _ignored = fs::remove_dir_all(&temp_root);
+    fs::create_dir_all(&temp_root)?;
+    fs::write(temp_root.join("app.js"), "console.log('ok');\n")?;
+    fs::write(
+        temp_root.join(".pkgrc"),
+        r#"{"compress":"Brotli","compressLevel":5,"targets":["node22-linux-x64"]}"#,
+    )?;
+    let plan_with = |extra: &[&str]| {
+        let mut args = extra.iter().map(OsString::from).collect::<Vec<_>>();
+        args.extend([
+            OsString::from("--output"),
+            OsString::from(temp_root.join("out").as_os_str()),
+            OsString::from(temp_root.join("app.js").as_os_str()),
+        ]);
+        plan_package(args)
+    };
+
+    let plan = plan_with(&[])?;
+    assert_eq!(plan.compression, Compression::Brotli);
+    assert_eq!(plan.compression_level, Some(5));
+
+    let plan = plan_with(&["--compress", "GZip", "--compress-level", "9"])?;
+    assert_eq!(plan.compression, Compression::Gzip);
+    assert_eq!(plan.compression_level, Some(9));
+
+    // The config level is validated against the CLI-selected algorithm too.
+    let plan = plan_with(&["--compress", "Zstd"])?;
+    assert_eq!(plan.compression_level, Some(5));
+
+    // Disabling compression on the CLI drops the config level.
+    let plan = plan_with(&["--compress", "None"])?;
+    assert_eq!(plan.compression, Compression::None);
+    assert_eq!(plan.compression_level, None);
+
+    for (extra, expected) in [
+        (
+            &["--compress", "GZip", "--compress-level", "10"][..],
+            "Invalid compression level 10 for GZip (accepted: 1-9)",
+        ),
+        (
+            &["--compress-level", "12"][..],
+            "Invalid compression level 12 for Brotli (accepted: 0-11)",
+        ),
+        (
+            &["--compress", "None", "--compress-level", "3"][..],
+            "Compression level 3 requires a compression algorithm",
+        ),
+    ] {
+        match plan_with(extra) {
+            Ok(plan) => return Err(format!("{extra:?} unexpectedly planned: {plan:?}").into()),
+            Err(error) => assert!(
+                matches!(&error, PkgError::Cli(message) if message.starts_with(expected)),
+                "{extra:?}: unexpected error {error:?}"
+            ),
+        }
+    }
+
+    fs::remove_dir_all(temp_root)?;
+    Ok(())
+}
+
+#[test]
 fn zstd_compression_from_config_rejects_pre_node_22_15_targets()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_root =

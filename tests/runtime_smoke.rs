@@ -394,6 +394,144 @@ fn exclude_dev_files_fixture_runs_when_real_cache_is_configured()
     Ok(())
 }
 
+/// Deterministic asset bytes shared by the Rust writer and the packaged
+/// script (`gen` in the fixture below): `noise` is an LCG stream that does
+/// not compress, anything else repeats a short text.
+fn compression_level_asset(kind: &str, len: usize) -> Vec<u8> {
+    let text = b"pkg compression level ";
+    let mut state = 12_345_u32;
+    (0..len)
+        .map(|index| {
+            if kind == "noise" {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                state.to_be_bytes()[0]
+            } else {
+                text[index % text.len()]
+            }
+        })
+        .collect()
+}
+
+/// Every codec at its extreme and default levels must round-trip packaged
+/// assets (sync, async and fd random access) through the real Node zlib.
+#[test]
+fn compression_levels_round_trip_assets_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("PKG_RUST_REAL_CACHE").is_none() {
+        eprintln!("skipping real runtime smoke: PKG_RUST_REAL_CACHE is not set");
+        return Ok(());
+    }
+    let fixture_dir =
+        std::env::temp_dir().join(format!("pkg-rust-compress-levels-{}", std::process::id()));
+    let _ignored = fs::remove_dir_all(&fixture_dir);
+    fs::create_dir_all(fixture_dir.join("assets"))?;
+    let cases = [
+        ("empty.txt", "text", 0),
+        ("tiny.txt", "text", 1),
+        ("text.txt", "text", 200_000),
+        ("noise.bin", "noise", 300_000),
+    ];
+    for (name, kind, len) in cases {
+        fs::write(
+            fixture_dir.join("assets").join(name),
+            compression_level_asset(kind, len),
+        )?;
+    }
+    fs::write(
+        fixture_dir.join("package.json"),
+        r#"{"name":"compression-levels","version":"1.0.0","bin":"index.js","pkg":{"assets":"assets/**/*"}}"#,
+    )?;
+    fs::write(
+        fixture_dir.join("index.js"),
+        r#"'use strict';
+const fs = require('fs');
+const path = require('path');
+function gen(kind, n) {
+  const text = 'pkg compression level ';
+  const b = Buffer.alloc(n);
+  let x = 12345;
+  for (let i = 0; i < n; i += 1) {
+    if (kind === 'noise') {
+      x = (Math.imul(x, 1103515245) + 12345) >>> 0;
+      b[i] = x >>> 24;
+    } else {
+      b[i] = text.charCodeAt(i % text.length);
+    }
+  }
+  return b;
+}
+const cases = [['empty.txt', 'text', 0], ['tiny.txt', 'text', 1],
+  ['text.txt', 'text', 200000], ['noise.bin', 'noise', 300000]];
+let pending = cases.length;
+for (const [name, kind, n] of cases) {
+  const p = path.join(__dirname, 'assets', name);
+  const want = gen(kind, n);
+  if (!fs.readFileSync(p).equals(want)) throw new Error('sync mismatch ' + name);
+  if (n > 10) {
+    const fd = fs.openSync(p, 'r');
+    const tail = Buffer.alloc(10);
+    fs.readSync(fd, tail, 0, 10, n - 10);
+    fs.closeSync(fd);
+    if (!tail.equals(want.subarray(n - 10))) throw new Error('fd mismatch ' + name);
+  }
+  fs.readFile(p, (error, got) => {
+    if (error) throw error;
+    if (!got.equals(want)) throw new Error('async mismatch ' + name);
+    pending -= 1;
+    if (pending === 0) console.log('assets-ok ' + cases.length);
+  });
+}
+"#,
+    )?;
+    // Zstd needs a Node >= 22.15 target; older real targets cover the rest.
+    let target = real_target();
+    let zstd_capable = ![
+        "node8", "node10", "node12", "node14", "node16", "node18", "node20",
+    ]
+    .iter()
+    .any(|old| target.starts_with(&format!("{old}-")));
+    // Four small packagings without bytecode (no fabricator processes): the
+    // default GZip/Brotli levels are covered by the compression fixture, and
+    // extra parallel packagings slow the timing-sensitive fs fixtures.
+    let mut variants: Vec<(&str, &[&str])> = vec![
+        ("gzip-9", &["--compress", "GZip", "--compress-level", "9"]),
+        (
+            "brotli-0",
+            &["--compress", "Brotli", "--compress-level", "0"],
+        ),
+    ];
+    if zstd_capable {
+        variants.extend([
+            ("zstd-default", &["--compress", "Zstd"][..]),
+            ("zstd-22", &["--compress", "Zstd", "--compress-level", "22"]),
+        ]);
+    }
+    for (name, codec_args) in variants {
+        let mut args = codec_args.to_vec();
+        args.extend(["--public", "--no-bytecode"]);
+        let Some(package_run) = package_and_run_real_fixture_with_options(
+            &format!("compress-level-{name}"),
+            &fixture_dir,
+            ".",
+            RealFixtureOptions {
+                package_args: &args,
+                ..RealFixtureOptions::success()
+            },
+        )?
+        else {
+            break;
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&package_run.run.stdout),
+            "assets-ok 4\n",
+            "{name}: {}",
+            String::from_utf8_lossy(&package_run.run.stderr)
+        );
+    }
+    fs::remove_dir_all(&fixture_dir)?;
+    Ok(())
+}
+
 #[test]
 fn mountpoint_fixtures_run_when_real_cache_is_configured() -> Result<(), Box<dyn std::error::Error>>
 {
