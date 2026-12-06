@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use swc_common::{FileName, SourceMap, sync::Lrc};
+use swc_common::{BytePos, FileName, SourceMap, sync::Lrc};
 
 use swc_ecma_ast::{
     ArrayLit, BinExpr, BlockStmtOrExpr, Callee, Decl, Expr, ExprOrSpread, ImportDecl,
@@ -72,9 +72,16 @@ pub struct DetectedUse {
 /// ```
 pub fn detect(source: &str) -> Result<Vec<DetectedUse>, PkgError> {
     let program = parse_program(source)?;
-    let mut visitor = Detector::default();
-    visitor.program(&program);
-    Ok(visitor.detected)
+    Ok(detect_in_program(&program, false))
+}
+
+fn detect_in_program(program: &Program, include_invalid_successful: bool) -> Vec<DetectedUse> {
+    let mut visitor = Detector {
+        include_invalid_successful,
+        detected: Vec::new(),
+    };
+    visitor.program(program);
+    visitor.detected
 }
 
 /// Return the debug strings produced by `visitorSuccessful(node, true)`.
@@ -91,14 +98,9 @@ pub fn detect(source: &str) -> Result<Vec<DetectedUse>, PkgError> {
 /// ```
 pub fn successful_debug_lines(source: &str) -> Result<Vec<String>, PkgError> {
     let program = parse_program(source)?;
-    let mut visitor = Detector {
-        include_invalid_successful: true,
-        detected: Vec::new(),
-    };
-    visitor.program(&program);
+    let detected = detect_in_program(&program, true);
 
-    Ok(visitor
-        .detected
+    Ok(detected
         .into_iter()
         .filter_map(|detected| match detected.kind {
             DetectionKind::Successful(derivative) => Some(successful_debug_output(
@@ -133,7 +135,6 @@ pub fn non_literal_and_cwd_debug_lines(source: &str) -> Result<Vec<String>, PkgE
         .collect())
 }
 
-#[derive(Default)]
 struct Detector {
     include_invalid_successful: bool,
     detected: Vec<DetectedUse>,
@@ -557,22 +558,50 @@ enum VisitNode<'a> {
     Prop(&'a PropOrSpread),
 }
 
+/// Parse configuration shared by the fast and reference parse paths.
+fn detect_syntax() -> Syntax {
+    Syntax::Es(EsSyntax {
+        jsx: true,
+        allow_return_outside_function: true,
+        ..Default::default()
+    })
+}
+
+/// Parse `source` directly from the borrowed string.
+///
+/// This is equivalent to registering the source in a fresh [`SourceMap`]
+/// (see [`parse_program_via_source_map`]) without copying the text into the
+/// map: a fresh map strips a leading BOM and places its first file at byte
+/// position 1, so the same input bounds yield identical spans, and therefore
+/// identical AST and identical parse-error messages (which embed spans).
 fn parse_program(source: &str) -> Result<Program, PkgError> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let Some(end) = u32::try_from(source.len())
+        .ok()
+        .and_then(|len| len.checked_add(FIRST_FILE_START_POS))
+    else {
+        // Positions would not fit a `BytePos`; keep the exact legacy path.
+        return parse_program_via_source_map(source);
+    };
+    let input = StringInput::new(source, BytePos(FIRST_FILE_START_POS), BytePos(end));
+    parse_program_from_input(input)
+}
+
+/// Byte position a fresh [`SourceMap`] assigns to the start of its first file.
+const FIRST_FILE_START_POS: u32 = 1;
+
+/// Reference parse path: register the source in a fresh [`SourceMap`] first.
+fn parse_program_via_source_map(source: &str) -> Result<Program, PkgError> {
     let cm: Lrc<SourceMap> = Default::default();
     let file = cm.new_source_file(
         FileName::Custom("input.js".into()).into(),
         source.to_owned(),
     );
-    let lexer = Lexer::new(
-        Syntax::Es(EsSyntax {
-            jsx: true,
-            allow_return_outside_function: true,
-            ..Default::default()
-        }),
-        Default::default(),
-        StringInput::from(&*file),
-        None,
-    );
+    parse_program_from_input(StringInput::from(&*file))
+}
+
+fn parse_program_from_input(input: StringInput<'_>) -> Result<Program, PkgError> {
+    let lexer = Lexer::new(detect_syntax(), Default::default(), input, None);
     let mut parser = Parser::new_from(lexer);
     let program = parser
         .parse_program()
@@ -976,4 +1005,105 @@ fn number_to_string(value: f64) -> String {
 
 fn quote_single(value: &str) -> String {
     format!("'{}'", value.replace('\'', "\\'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_in_program, parse_program, parse_program_via_source_map};
+
+    /// Snippets that stress the lexer/parser edges detection depends on.
+    const CORPUS: &[&str] = &[
+        "",
+        "\u{feff}",
+        "\u{feff}require('bom');",
+        "\u{feff}\u{feff}require('double-bom');",
+        "// require('commented')\n/* require(\"block\") */\nmodule.exports = 1;",
+        "const s = `require('${name}')`; const t = `plain`; require(`tpl`);",
+        "const r = /require\\('x'\\)/g; const d = a / require('div') / b;",
+        "import('dyn'); import(name); const m = await import('awaited');",
+        "require .resolve('spaced'); require\n.resolve('newline', 'must-exclude');",
+        "requir\\u0065('escaped'); \\u0072equire('escaped2'); require.resolv\\u{65}('x');",
+        "require('a', 'may-exclude'); require(dynamic, 'must-exclude'); require(x + 'y');",
+        "path.join(__dirname, 'view.html'); path.resolve('a', b); path.join(__dirname, x);",
+        "try { require('in-try'); } catch (e) { require('in-catch'); } finally { require('fin'); }",
+        "import def, { a, b as c } from 'esm'; import * as ns from 'ns'; export const x = 1;",
+        "return require('top-level-return');",
+        "const el = <div>{require('jsx')}</div>;",
+        "<!-- html comment\nrequire('after-html-comment');",
+        "'use strict'; var ü = '日本語'; require('ünïcödé');",
+        "function f( { require('unclosed');",
+        "require('a'));",
+        "var var = 1;",
+        "let x = 1; let x = 2;",
+        "({a: 1} = 1);",
+        "with (obj) { require('with'); }",
+        "`unterminated template",
+        "'unterminated string",
+        "/unterminated regex",
+        "a\u{2028}b; require('line-separator');",
+        "x = 1 /* trailing comment",
+        "require('a')\nrequire('b')\n(function(){})()",
+        "class A { #p = require('private'); static { require('static-block'); } }",
+        "label: for (;;) { require('loop'); break label; }",
+    ];
+
+    #[test]
+    fn direct_parse_matches_source_map_parse() {
+        for source in CORPUS {
+            let fast = parse_program(source);
+            let reference = parse_program_via_source_map(source);
+            match (&fast, &reference) {
+                (Ok(fast), Ok(reference)) => {
+                    assert_eq!(fast, reference, "AST differs for {source:?}");
+                    assert_eq!(
+                        detect_in_program(fast, false),
+                        detect_in_program(reference, false),
+                        "detections differ for {source:?}"
+                    );
+                    assert_eq!(
+                        detect_in_program(fast, true),
+                        detect_in_program(reference, true),
+                        "debug detections differ for {source:?}"
+                    );
+                }
+                (Err(fast), Err(reference)) => {
+                    assert_eq!(
+                        fast.to_string(),
+                        reference.to_string(),
+                        "parse errors differ for {source:?}"
+                    );
+                }
+                _ => {
+                    assert!(
+                        fast.is_ok() == reference.is_ok(),
+                        "parse outcome differs for {source:?}: {fast:?} vs {reference:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_covers_successes_and_parse_errors() {
+        let failures = CORPUS
+            .iter()
+            .filter(|source| parse_program(source).is_err())
+            .count();
+        assert!(failures >= 3, "corpus must exercise parse errors");
+        assert!(
+            failures < CORPUS.len(),
+            "corpus must exercise successful parses"
+        );
+    }
+
+    #[test]
+    fn detect_is_repeatable() -> Result<(), crate::PkgError> {
+        let source = "require('a'); try { require(b); } catch (_) {} import('c');";
+        let first = super::detect(source)?;
+        for _ in 0..64 {
+            assert_eq!(super::detect(source)?, first);
+        }
+        assert_eq!(first.len(), 3);
+        Ok(())
+    }
 }

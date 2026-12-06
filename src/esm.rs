@@ -7,8 +7,9 @@
 //! `.dirname` to their CommonJS equivalents natively (the JS implementation
 //! patches esbuild output with a shim for the same effect).
 
-use std::path::Path;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use swc_common::{FileName, GLOBALS, Globals, Mark, SourceMap, sync::Lrc};
 use swc_ecma_ast::{Callee, EsVersion, Expr, Lit, Module, ModuleDecl, ModuleItem, Program, Str};
@@ -55,20 +56,74 @@ pub(crate) fn is_esm_file(path: &Path) -> bool {
     let mut current = path.parent();
     while let Some(directory) = current {
         let package_json = directory.join("package.json");
-        if package_json.is_file() {
-            return std::fs::read_to_string(&package_json)
-                .ok()
-                .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
-                .and_then(|json| {
-                    json.get("type")
-                        .and_then(|value| value.as_str())
-                        .map(|value| value == "module")
-                })
-                .unwrap_or(false);
+        if let Ok(metadata) = std::fs::metadata(&package_json)
+            && metadata.is_file()
+        {
+            return package_json_is_module(&package_json, &metadata);
         }
         current = directory.parent();
     }
     false
+}
+
+/// Whether the `package.json` at `path` declares `"type": "module"`.
+///
+/// Every JavaScript file consults its nearest `package.json`, so the answer
+/// is memoized per manifest path. A cached answer is reused only while the
+/// manifest's metadata (size, modification and change times, inode) is
+/// unchanged, so a manifest rewritten during the process is read again.
+fn package_json_is_module(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (ManifestStamp, bool)>>> = OnceLock::new();
+    let stamp = ManifestStamp::new(metadata);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(cache) = cache.lock()
+        && let Some((cached_stamp, is_module)) = cache.get(path)
+        && *cached_stamp == stamp
+    {
+        return *is_module;
+    }
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let is_module = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|json| {
+            json.get("type")
+                .and_then(|value| value.as_str())
+                .map(|value| value == "module")
+        })
+        .unwrap_or(false);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(path.to_path_buf(), (stamp, is_module));
+    }
+    is_module
+}
+
+/// File metadata that changes whenever a manifest is rewritten.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ManifestStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl ManifestStamp {
+    fn new(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            unix: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
 }
 
 /// JS `common.unlikelyJavascript` plus the `.d.ts` compound-extension check.
@@ -118,24 +173,32 @@ pub(crate) fn transform_esm_to_cjs(code: &str, filename: &Path) -> EsmTransform 
         return EsmTransform::untransformed(code, None);
     }
 
-    let analysis = analyze_module(code);
-    let mut code_to_transform = code.to_owned();
-    if let Some(analysis) = &analysis
-        && analysis.has_top_level_await
-    {
-        if analysis.has_exports {
-            return EsmTransform::untransformed(
-                code,
-                Some(format!(
-                    "Module {} has both top-level await and export statements. This combination cannot be safely transformed to CommonJS in pkg's ESM transformer. The original source code will be used as-is; depending on the package visibility and build configuration, bytecode compilation may fail and the module may need to be loaded from source or be skipped.",
-                    filename.display()
-                )),
-            );
-        }
-        code_to_transform = wrap_in_async_iife(code, &analysis.import_spans);
-    }
+    // The source is parsed once: the same parse feeds the analysis and,
+    // unless the source must first be wrapped for top-level await, the
+    // transformation itself. Re-parsing the unchanged text in a fresh source
+    // map would yield the identical module (and the identical error).
+    let transformed = match parse_esm_module(code) {
+        Err(message) => Err(message),
+        Ok(parsed) => match analyze_module(&parsed) {
+            Some(analysis) if analysis.has_top_level_await => {
+                if analysis.has_exports {
+                    return EsmTransform::untransformed(
+                        code,
+                        Some(format!(
+                            "Module {} has both top-level await and export statements. This combination cannot be safely transformed to CommonJS in pkg's ESM transformer. The original source code will be used as-is; depending on the package visibility and build configuration, bytecode compilation may fail and the module may need to be loaded from source or be skipped.",
+                            filename.display()
+                        )),
+                    );
+                }
+                drop(parsed);
+                let wrapped = wrap_in_async_iife(code, &analysis.import_spans);
+                transform_module_source(&wrapped, filename.parent())
+            }
+            Some(_) | None => transform_parsed_module(parsed, filename.parent()),
+        },
+    };
 
-    match transform_module_source(&code_to_transform, filename.parent()) {
+    match transformed {
         Ok(output) => EsmTransform {
             code: output,
             is_transformed: true,
@@ -158,8 +221,9 @@ struct ModuleAnalysis {
     import_spans: Vec<(usize, usize)>,
 }
 
-fn analyze_module(code: &str) -> Option<ModuleAnalysis> {
-    let (module, base_offset) = parse_esm_module(code).ok()?;
+fn analyze_module(parsed: &ParsedModule) -> Option<ModuleAnalysis> {
+    let module = &parsed.module;
+    let base_offset = parsed.base_offset;
 
     let mut has_exports = false;
     let mut import_spans = Vec::new();
@@ -256,7 +320,15 @@ fn wrap_in_async_iife(code: &str, import_spans: &[(usize, usize)]) -> String {
     format!("{imports}\n(async () => {{\n{rest}\n}})()")
 }
 
-fn parse_esm_module(code: &str) -> Result<(Module, usize), String> {
+/// A module parsed in its own source map, ready for analysis and transform.
+struct ParsedModule {
+    source_map: Lrc<SourceMap>,
+    module: Module,
+    /// Source-map position of the first byte of the source.
+    base_offset: usize,
+}
+
+fn parse_esm_module(code: &str) -> Result<ParsedModule, String> {
     let cm: Lrc<SourceMap> = Default::default();
     let file = cm.new_source_file(FileName::Custom("module.js".into()).into(), code.to_owned());
     let base_offset = usize::try_from(file.start_pos.0).map_err(|error| error.to_string())?;
@@ -276,7 +348,11 @@ fn parse_esm_module(code: &str) -> Result<(Module, usize), String> {
     if let Some(error) = parser.take_errors().into_iter().next() {
         return Err(format!("{error:?}"));
     }
-    Ok((module, base_offset))
+    Ok(ParsedModule {
+        source_map: cm,
+        module,
+        base_offset,
+    })
 }
 
 /// Rewrites bare specifiers that only resolve through the `import` exports
@@ -371,25 +447,18 @@ fn relative_specifier(from_dir: &Path, to: &Path) -> Option<String> {
 }
 
 fn transform_module_source(code: &str, base_dir: Option<&Path>) -> Result<String, String> {
-    let cm: Lrc<SourceMap> = Default::default();
-    let file = cm.new_source_file(FileName::Custom("module.js".into()).into(), code.to_owned());
-    let lexer = Lexer::new(
-        Syntax::Es(EsSyntax {
-            decorators: true,
-            ..Default::default()
-        }),
-        EsVersion::latest(),
-        StringInput::from(&*file),
-        None,
-    );
-    let mut parser = Parser::new_from(lexer);
-    let module = parser
-        .parse_module()
-        .map_err(|error| format!("{error:?}"))?;
-    if let Some(error) = parser.take_errors().into_iter().next() {
-        return Err(format!("{error:?}"));
-    }
+    transform_parsed_module(parse_esm_module(code)?, base_dir)
+}
 
+fn transform_parsed_module(
+    parsed: ParsedModule,
+    base_dir: Option<&Path>,
+) -> Result<String, String> {
+    let ParsedModule {
+        source_map: cm,
+        module,
+        ..
+    } = parsed;
     let globals = Globals::new();
     let mut program = Program::Module(module);
     if let Some(base_dir) = base_dir {
@@ -447,7 +516,10 @@ fn transform_module_source(code: &str, base_dir: Option<&Path>) -> Result<String
 mod tests {
     use std::path::Path;
 
-    use super::{rewrite_mjs_require_paths, transform_esm_to_cjs};
+    use super::{
+        is_esm_file, rewrite_mjs_require_paths, transform_esm_to_cjs, transform_module_source,
+        wrap_in_async_iife,
+    };
 
     #[test]
     fn transforms_esm_imports_and_exports_to_cjs() {
@@ -684,5 +756,89 @@ mod tests {
         assert!(rewritten.contains("require('./x.js')"));
         assert!(rewritten.contains("require(\"../y.js\")"));
         assert!(rewritten.contains("require('pkg/z.mjs')"));
+    }
+
+    /// The analysis parse is reused for the transform; the result must match
+    /// transforming a fresh parse of the same text (the previous pipeline).
+    #[test]
+    fn single_parse_transform_matches_reparse() {
+        let base = Path::new("/nonexistent-pkg-rust-esm-base");
+        let corpus = [
+            "import { readFile } from 'fs';\nexport const answer = 42;\n",
+            "import def, * as ns from 'fs';\nexport default function () { return [def, ns]; }\n",
+            "export * from 'path';\nexport { join as j } from 'path';\nconsole.log(import.meta.url);\n",
+            "const later = import('fs');\nasync function f() { await later; }\nexport { f };\n",
+            "@dec class A {}\nexport { A };\n",
+            "// comment only\n",
+            "",
+            "\u{feff}import x from 'fs'; export { x };",
+        ];
+        for code in corpus {
+            let result = transform_esm_to_cjs(code, &base.join("module.mjs"));
+            let expected = transform_module_source(code, Some(base));
+            assert!(result.is_transformed, "{code:?}: {:?}", result.warning);
+            assert_eq!(Ok(result.code), expected, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn single_parse_keeps_parse_error_warning_and_tla_wrapping() {
+        let base = Path::new("/nonexistent-pkg-rust-esm-base");
+        let file = base.join("module.mjs");
+        for broken in ["import { from 'fs';", "export const = 1;", "import x from;"] {
+            let result = transform_esm_to_cjs(broken, &file);
+            let expected = transform_module_source(broken, Some(base))
+                .err()
+                .map(|message| {
+                    format!(
+                        "Failed to transform ESM to CJS for {}: {message}",
+                        file.display()
+                    )
+                });
+            assert!(!result.is_transformed);
+            assert_eq!(result.code, broken);
+            assert!(expected.is_some(), "{broken:?} must fail to parse");
+            assert_eq!(result.warning, expected, "{broken:?}");
+        }
+
+        let tla = "import fs from 'fs';\nconst data = await Promise.resolve(1);\nconsole.log(data, fs);\n";
+        let result = transform_esm_to_cjs(tla, &file);
+        let wrapped = wrap_in_async_iife(tla, &[(0, "import fs from 'fs';".len())]);
+        assert!(result.is_transformed);
+        assert_eq!(
+            Ok(result.code),
+            transform_module_source(&wrapped, Some(base))
+        );
+    }
+
+    #[test]
+    fn package_type_cache_tracks_manifest_rewrites() -> Result<(), std::io::Error> {
+        let root =
+            std::env::temp_dir().join(format!("pkg-rust-esm-type-cache-{}", std::process::id()));
+        let _ignored = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lib"))?;
+        let file = root.join("lib/index.js");
+        let manifest = root.join("package.json");
+
+        std::fs::write(&manifest, r#"{"type":"module"}"#)?;
+        assert!(is_esm_file(&file));
+        assert!(is_esm_file(&file), "cached answer must agree");
+
+        std::fs::write(&manifest, r#"{"type":"commonjs"}"#)?;
+        assert!(!is_esm_file(&file), "in-place rewrite must be observed");
+
+        // Replace through a rename (new inode), as editors and npm do.
+        let staged = root.join("package.json.tmp");
+        std::fs::write(&staged, r#"{ "type": "module" }"#)?;
+        std::fs::rename(&staged, &manifest)?;
+        assert!(is_esm_file(&file), "replaced manifest must be observed");
+
+        std::fs::write(root.join("lib/package.json"), "{}")?;
+        assert!(!is_esm_file(&file), "a nearer manifest must win");
+        std::fs::write(root.join("lib/package.json"), "not json")?;
+        assert!(!is_esm_file(&file), "invalid manifests are not ESM markers");
+
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }
