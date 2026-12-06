@@ -80,6 +80,12 @@ Omitted pieces are filled from the host defaults. Base binaries are read from
 fetched binaries are downloaded from the pkg-fetch GitHub release and verified
 against the embedded SHA-256 table.
 
+For little-endian ELF64 executable bases (the Linux pkg-fetch binaries), whole
+pages of never-mapped zero padding between load segments are dropped before the
+payload is appended. Virtual addresses and every mapped byte stay the same, so
+the running process is identical; it saves about 1.4 MB per node22 linux-x64
+output.
+
 ## Current Limits
 
 - Native addon handling supports cached `.node.<platform>.<nodeVersion>`

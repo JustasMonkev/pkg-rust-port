@@ -128,7 +128,9 @@ pub fn produce_manifest(
 ///
 /// This mirrors the JavaScript producer's byte layout while staying in memory:
 /// binary first, payload second, prelude last, then placeholder values patched
-/// back into the binary segment.
+/// back into the binary segment. For little-endian ELF64 `ET_EXEC` base
+/// binaries, whole pages of never-mapped zero padding between loadable
+/// segments are removed first; the mapped process image stays identical.
 ///
 /// # Example
 ///
@@ -314,13 +316,20 @@ fn build_executable_image_with_fabricator(
     prelude_template: &str,
     options: ProducerBuildOptions<'_>,
 ) -> Result<ProducedExecutableWithWarnings, PkgError> {
-    // Scanning the base binary for placeholders only needs the binary, so it
-    // runs on a helper thread while the payload is built; the results are
-    // settled against the final image below.
+    // Preparing the base binary only needs the binary, so it runs on a helper
+    // thread while the payload is built: first the never-mapped zero padding
+    // between ELF load segments is dropped (about 1.4 MB in the node22
+    // linux-x64 base; the mapped image is unchanged), then the compacted
+    // binary is scanned for placeholders, whose results are settled against
+    // the final image below.
+    let mut binary = binary;
     let (built, binary_placeholders) = std::thread::scope(|scope| {
         let discovery = std::thread::Builder::new()
             .name("pkg-rust-placeholders".to_owned())
-            .spawn_scoped(scope, || discover_placeholder_array(&binary))
+            .spawn_scoped(scope, || {
+                compact_base_binary(&mut binary);
+                discover_placeholder_array(&binary)
+            })
             .ok();
         let built = build_manifest_and_payload(
             packed,
@@ -331,9 +340,23 @@ fn build_executable_image_with_fabricator(
             options.fallback_to_source,
             &options.native_addons,
         );
-        let binary_placeholders = discovery.and_then(|handle| handle.join().ok());
+        let binary_placeholders = discovery.map(std::thread::ScopedJoinHandle::join);
         (built, binary_placeholders)
     });
+    let binary_placeholders = match binary_placeholders {
+        Some(Ok(found)) => Some(found),
+        // The helper may have stopped mid-way through rewriting the binary.
+        Some(Err(_panic)) => {
+            return Err(PkgError::Pack(
+                "base binary preparation thread panicked".to_owned(),
+            ));
+        }
+        // The helper never started: prepare the binary here instead.
+        None => {
+            compact_base_binary(&mut binary);
+            None
+        }
+    };
     let (manifest, payload, warnings) = built?;
     let prelude = prelude_buffer_from_prelude(&render_prelude(prelude_template, &manifest)?);
     let payload_position = binary.len() as u64;
@@ -383,6 +406,12 @@ fn build_executable_image_with_fabricator(
         executable: produced,
         warnings,
     })
+}
+
+/// Remove never-mapped zero padding between ELF load segments in place.
+fn compact_base_binary(binary: &mut Vec<u8>) {
+    let taken = std::mem::take(binary);
+    *binary = crate::elf_compact::compact_load_padding(taken);
 }
 
 fn fail_on_hidden_bytecode_warnings(warnings: &[PackageWarning]) -> Result<(), PkgError> {
