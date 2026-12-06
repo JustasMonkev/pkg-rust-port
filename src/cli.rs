@@ -166,8 +166,8 @@ struct Cli {
 const CLI_EXAMPLES: &str = "\
 All build-shaping flags above (compress, fallback-to-source, public, public-packages,
 public-source-only, options, bytecode, native-build, no-dict, debug, signature, sea,
-exclude-dev-files) can also be set in the pkg config file (camelCase keys). CLI flags override
-config values.
+exclude-dev-files) can also be set in the pkg config file (camelCase keys).
+CLI flags override config values.
 
 Examples:
 
