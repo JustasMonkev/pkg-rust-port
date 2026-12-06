@@ -34,6 +34,7 @@
 //! error rather than emitting a binary that would crash at startup.
 
 use crate::error::PkgError;
+use crate::produce::SubsliceFinder;
 use crate::target::Platform;
 
 /// The ELF note name Node's resource finder matches (NUL-terminated).
@@ -93,20 +94,23 @@ fn flip_sea_fuse(image: &mut [u8]) -> Result<(), PkgError> {
     let mut needle = sea_fuse_sentinel().into_bytes();
     needle.extend_from_slice(b":0");
 
-    let mut matches = image
-        .windows(needle.len())
-        .enumerate()
-        .filter(|(_, window)| *window == needle.as_slice())
-        .map(|(index, _)| index);
+    // SIMD literal search instead of a naive scan over the ~75 MB image. The
+    // second search starts one byte past the first hit, so overlapping
+    // occurrences are still reported as duplicates.
+    let finder = SubsliceFinder::new(&needle);
+    let start = finder.find(image);
+    let duplicate = start
+        .and_then(|start| image.get(start + 1..))
+        .and_then(|rest| finder.find(rest));
 
-    let Some(start) = matches.next() else {
+    let Some(start) = start else {
         return Err(PkgError::Sea(
             "SEA fuse sentinel not found in the Node binary; the downloaded base \
              binary is not a SEA-capable build"
                 .to_owned(),
         ));
     };
-    if matches.next().is_some() {
+    if duplicate.is_some() {
         return Err(PkgError::Sea(
             "Multiple occurrences of the SEA fuse sentinel in the Node binary".to_owned(),
         ));
