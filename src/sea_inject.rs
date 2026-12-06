@@ -80,7 +80,10 @@ pub(crate) fn inject_sea_blob(
         Platform::Macos => inject_macho(image, blob),
         Platform::Linux | Platform::LinuxStatic | Platform::Alpine | Platform::Freebsd => {
             flip_sea_fuse(&mut image)?;
-            inject_elf(image, blob)
+            // Drop never-mapped zero padding between load segments first
+            // (about 1 MB in official node22 linux-x64); mapped bytes and
+            // virtual addresses are unchanged.
+            inject_elf(crate::elf_compact::compact_load_padding(image), blob)
         }
     }
 }

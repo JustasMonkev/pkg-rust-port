@@ -24,6 +24,7 @@ mod compress;
 mod config;
 mod detect;
 mod dictionary;
+mod elf_compact;
 mod error;
 mod esm;
 mod fabricate;
