@@ -9,8 +9,8 @@ use crate::common::PathStyle;
 use crate::compress::Compression;
 use crate::config::PackageJson;
 use crate::error::PkgError;
-use crate::fetch::PkgFetchCache;
-use crate::package::build_package_with_provider;
+use crate::fetch::{PkgFetchCache, ReusingBinaryProvider};
+use crate::package::{build_package_with_provider, fabricator_for_target};
 use crate::prelude::prelude_template;
 use crate::target::{NodeTarget, Platform, TargetDefaults, output_names, parse_targets};
 use crate::walk::Marker;
@@ -332,7 +332,10 @@ where
     let build_thread = std::thread::Builder::new()
         .name("pkg-rust-build".to_owned())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || build_package_with_provider(&plan, &cache, &prelude))
+        .spawn(move || {
+            let provider = ReusingBinaryProvider::new(&cache, reused_base_binaries(&plan));
+            build_package_with_provider(&plan, &provider, &prelude)
+        })
         .map_err(|source| PkgError::Io {
             path: "pkg-rust-build thread".to_owned(),
             source,
@@ -355,6 +358,21 @@ where
         }
     }
     Ok(())
+}
+
+/// Targets whose base binary the build requests twice: with bytecode on, an
+/// output whose fabricator target is the output target itself fetches the
+/// same verified binary again for fabrication.
+fn reused_base_binaries(plan: &PackagePlan) -> Vec<NodeTarget> {
+    if !plan.bytecode {
+        return Vec::new();
+    }
+    plan.outputs
+        .iter()
+        .map(|planned| &planned.target)
+        .filter(|target| fabricator_for_target(target) == **target)
+        .cloned()
+        .collect()
 }
 
 fn parse_cli<I, S>(argv: I) -> Result<Cli, PkgError>

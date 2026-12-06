@@ -314,15 +314,27 @@ fn build_executable_image_with_fabricator(
     prelude_template: &str,
     options: ProducerBuildOptions<'_>,
 ) -> Result<ProducedExecutableWithWarnings, PkgError> {
-    let (manifest, payload, warnings) = build_manifest_and_payload(
-        packed,
-        options.compression,
-        options.style,
-        options.fabricator_path,
-        options.bakes,
-        options.fallback_to_source,
-        &options.native_addons,
-    )?;
+    // Scanning the base binary for placeholders only needs the binary, so it
+    // runs on a helper thread while the payload is built; the results are
+    // settled against the final image below.
+    let (built, binary_placeholders) = std::thread::scope(|scope| {
+        let discovery = std::thread::Builder::new()
+            .name("pkg-rust-placeholders".to_owned())
+            .spawn_scoped(scope, || discover_placeholder_array(&binary))
+            .ok();
+        let built = build_manifest_and_payload(
+            packed,
+            options.compression,
+            options.style,
+            options.fabricator_path,
+            options.bakes,
+            options.fallback_to_source,
+            &options.native_addons,
+        );
+        let binary_placeholders = discovery.and_then(|handle| handle.join().ok());
+        (built, binary_placeholders)
+    });
+    let (manifest, payload, warnings) = built?;
     let prelude = prelude_buffer_from_prelude(&render_prelude(prelude_template, &manifest)?);
     let payload_position = binary.len() as u64;
     let payload_size = payload.len() as u64;
@@ -330,10 +342,16 @@ fn build_executable_image_with_fabricator(
     let prelude_size = prelude.len() as u64;
 
     let mut bytes = binary;
+    // One exact reservation: growing the base binary twice via doubling could
+    // copy the ~74 MB image more than once and over-allocate.
+    bytes.reserve_exact(payload.len() + prelude.len());
     bytes.extend_from_slice(&payload);
     bytes.extend_from_slice(&prelude);
 
-    let placeholders = discover_placeholders(&bytes);
+    let placeholders = match binary_placeholders {
+        Some(found) => settle_placeholders(found, &bytes),
+        None => discover_placeholders(&bytes),
+    };
     let values = PlaceholderValues {
         bakery: options.bakery,
         payload_position,
@@ -583,22 +601,99 @@ pub fn render_prelude(template: &str, manifest: &ProducerManifest) -> Result<Str
 /// ```
 #[must_use]
 pub fn discover_placeholders(binary: &[u8]) -> PlaceholderSet {
-    let bakery = bakery_placeholder();
+    placeholder_set(discover_placeholder_array(binary))
+}
+
+/// Needle and padding byte for each placeholder, in `PlaceholderSet` order.
+fn placeholder_searches(bakery: &[u8]) -> [(&[u8], u8); 5] {
+    [
+        (bakery, b'\0'),
+        (PAYLOAD_POSITION_PLACEHOLDER.as_bytes(), b' '),
+        (PAYLOAD_SIZE_PLACEHOLDER.as_bytes(), b' '),
+        (PRELUDE_POSITION_PLACEHOLDER.as_bytes(), b' '),
+        (PRELUDE_SIZE_PLACEHOLDER.as_bytes(), b' '),
+    ]
+}
+
+fn placeholder_set(found: [Option<Placeholder>; 5]) -> PlaceholderSet {
+    let [
+        bakery,
+        payload_position,
+        payload_size,
+        prelude_position,
+        prelude_size,
+    ] = found;
     PlaceholderSet {
-        bakery: discover_placeholder(binary, &bakery, b'\0'),
-        payload_position: discover_placeholder(
-            binary,
-            PAYLOAD_POSITION_PLACEHOLDER.as_bytes(),
-            b' ',
-        ),
-        payload_size: discover_placeholder(binary, PAYLOAD_SIZE_PLACEHOLDER.as_bytes(), b' '),
-        prelude_position: discover_placeholder(
-            binary,
-            PRELUDE_POSITION_PLACEHOLDER.as_bytes(),
-            b' ',
-        ),
-        prelude_size: discover_placeholder(binary, PRELUDE_SIZE_PLACEHOLDER.as_bytes(), b' '),
+        bakery,
+        payload_position,
+        payload_size,
+        prelude_position,
+        prelude_size,
     }
+}
+
+fn discover_placeholder_array(binary: &[u8]) -> [Option<Placeholder>; 5] {
+    let bakery = bakery_placeholder();
+    let searches = placeholder_searches(&bakery);
+    if binary.len() >= PARALLEL_DISCOVERY_MIN_LEN {
+        discover_placeholders_parallel(binary, searches)
+    } else {
+        searches.map(|(needle, padder)| discover_placeholder(binary, needle, padder))
+    }
+}
+
+/// Turn placeholders discovered in a prefix of `image` (the base binary) into
+/// exactly what [`discover_placeholders`] would return for all of `image`.
+///
+/// A prefix hit is the leftmost occurrence in the whole image too: any match
+/// starting earlier would lie in the prefix or straddle its end, after the
+/// hit. It is final unless it is apostrophe-preceded, the yao-pkg/pkg#86 case
+/// where the search keeps looking for a later occurrence that could sit past
+/// the prefix. Those placeholders, and ones the prefix lacks, are searched
+/// again over the whole image.
+fn settle_placeholders(prefix_found: [Option<Placeholder>; 5], image: &[u8]) -> PlaceholderSet {
+    let bakery = bakery_placeholder();
+    let searches = placeholder_searches(&bakery);
+    let mut settled = prefix_found;
+    for (found, (needle, padder)) in settled.iter_mut().zip(searches) {
+        let is_final = found.as_ref().is_some_and(|placeholder| {
+            placeholder.position == 0 || image.get(placeholder.position - 1) != Some(&b'\'')
+        });
+        if !is_final {
+            *found = discover_placeholder(image, needle, padder);
+        }
+    }
+    placeholder_set(settled)
+}
+
+/// Inputs at least this large search for each placeholder on its own thread.
+/// Real base binaries are tens of megabytes with the placeholders deep inside,
+/// so the five independent scans dominate; tiny test binaries stay serial.
+const PARALLEL_DISCOVERY_MIN_LEN: usize = 4 * 1024 * 1024;
+
+/// Run the independent placeholder searches concurrently. Each search is the
+/// exact serial algorithm, so results are identical; a search whose thread
+/// cannot be spawned (or panics) is simply redone on the calling thread.
+fn discover_placeholders_parallel(
+    binary: &[u8],
+    searches: [(&[u8], u8); 5],
+) -> [Option<Placeholder>; 5] {
+    std::thread::scope(|scope| {
+        let handles = searches.map(|(needle, padder)| {
+            std::thread::Builder::new()
+                .name("pkg-rust-placeholder".to_owned())
+                .spawn_scoped(scope, move || discover_placeholder(binary, needle, padder))
+                .ok()
+        });
+        let mut results = [None, None, None, None, None];
+        for ((result, handle), (needle, padder)) in results.iter_mut().zip(handles).zip(searches) {
+            *result = match handle.map(std::thread::ScopedJoinHandle::join) {
+                Some(Ok(found)) => found,
+                _ => discover_placeholder(binary, needle, padder),
+            };
+        }
+        results
+    })
 }
 
 fn bakery_placeholder() -> Vec<u8> {
@@ -674,29 +769,30 @@ pub enum PlaceholderKind {
 }
 
 fn discover_placeholder(binary: &[u8], needle: &[u8], padder: u8) -> Option<Placeholder> {
-    discover_placeholder_from(binary, needle, padder, 0)
+    let finder = SubsliceFinder::new(needle);
+    discover_placeholder_from(binary, &finder, padder, 0)
 }
 
 fn discover_placeholder_from(
     binary: &[u8],
-    needle: &[u8],
+    finder: &SubsliceFinder<'_>,
     padder: u8,
     search_offset: usize,
 ) -> Option<Placeholder> {
-    let position = search_offset + find_subslice(binary.get(search_offset..)?, needle)?;
+    let needle_len = finder.needle.len();
+    let position = search_offset + finder.find(binary.get(search_offset..)?)?;
     // yao-pkg/pkg#86: an apostrophe before the match means this occurrence is
     // a quoted source-code literal inside the binary, not the real injection
     // site; prefer a later occurrence when one exists.
     if position > 0
         && binary.get(position - 1) == Some(&b'\'')
-        && let Some(next) =
-            discover_placeholder_from(binary, needle, padder, position + needle.len())
+        && let Some(next) = discover_placeholder_from(binary, finder, padder, position + needle_len)
     {
         return Some(next);
     }
     Some(Placeholder {
         position,
-        size: needle.len(),
+        size: needle_len,
         padder,
     })
 }
@@ -733,6 +829,44 @@ fn inject_placeholder(
     Ok(())
 }
 
+/// Leftmost exact byte-string search.
+///
+/// Placeholders sit tens of megabytes into a base Node binary (and the search
+/// covers the appended payload too), so a naive `windows().position()` scan
+/// dominated image production. The regex crate (already a dependency) compiles
+/// a pure literal pattern down to its SIMD `memmem` prefilter, which is over an
+/// order of magnitude faster; the naive scan remains only as a fallback should
+/// the pattern fail to compile.
+pub(crate) struct SubsliceFinder<'a> {
+    needle: &'a [u8],
+    regex: Option<regex::bytes::Regex>,
+}
+
+impl<'a> SubsliceFinder<'a> {
+    pub(crate) fn new(needle: &'a [u8]) -> Self {
+        let regex = if needle.is_empty() {
+            None
+        } else {
+            let pattern = needle
+                .iter()
+                .map(|byte| format!("\\x{byte:02x}"))
+                .collect::<String>();
+            regex::bytes::RegexBuilder::new(&pattern)
+                .unicode(false)
+                .build()
+                .ok()
+        };
+        Self { needle, regex }
+    }
+
+    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        match &self.regex {
+            Some(regex) => regex.find(haystack).map(|found| found.start()),
+            None => find_subslice(haystack, self.needle),
+        }
+    }
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -743,7 +877,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn manifest_vfs_json(manifest: &ProducerManifest) -> BTreeMap<String, BTreeMap<String, [u64; 2]>> {
+fn manifest_vfs_json(manifest: &ProducerManifest) -> BTreeMap<&str, BTreeMap<String, [u64; 2]>> {
     manifest
         .vfs
         .iter()
@@ -752,7 +886,7 @@ fn manifest_vfs_json(manifest: &ProducerManifest) -> BTreeMap<String, BTreeMap<S
                 .iter()
                 .map(|(store, pointer)| (store.to_string(), [pointer.offset, pointer.size]))
                 .collect();
-            (path.clone(), stores)
+            (path.as_str(), stores)
         })
         .collect()
 }
@@ -1474,6 +1608,104 @@ process.stdin.resume();
                 native_addons,
             },
         )
+    }
+
+    #[test]
+    fn subslice_finder_matches_naive_search() {
+        let haystack =
+            b"ab\0// BAKERY x// PAYLOAD_SIZE //\xff\xfe.*+?()[]{}|^$\\// PAYLOAD_SIZE //";
+        let needles: [&[u8]; 9] = [
+            b"",
+            b"a",
+            b"\0// BAKERY ",
+            b"// PAYLOAD_SIZE //",
+            b"\xff\xfe",
+            b".*+?()[]{}|^$\\",
+            b"//",
+            b"missing",
+            b"ab\0// BAKERY x// PAYLOAD_SIZE //\xff\xfe.*+?()[]{}|^$\\// PAYLOAD_SIZE //!",
+        ];
+        for needle in needles {
+            for offset in 0..haystack.len() {
+                assert_eq!(
+                    SubsliceFinder::new(needle).find(&haystack[offset..]),
+                    find_subslice(&haystack[offset..], needle),
+                    "needle {needle:?} at offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_placeholder_discovery_matches_serial_on_large_binary() {
+        let mut binary = vec![b'x'; PARALLEL_DISCOVERY_MIN_LEN];
+        // A quoted literal occurrence first (yao-pkg/pkg#86), then the real
+        // placeholders, then trailing copies that must be ignored.
+        binary.extend_from_slice(b"'// PAYLOAD_SIZE //';");
+        binary.extend_from_slice(&binary_with_placeholders());
+        binary.extend_from_slice(&binary_with_placeholders());
+        assert!(binary.len() >= PARALLEL_DISCOVERY_MIN_LEN);
+
+        let parallel = discover_placeholders(&binary);
+        let bakery = bakery_placeholder();
+        let serial = PlaceholderSet {
+            bakery: discover_placeholder(&binary, &bakery, b'\0'),
+            payload_position: discover_placeholder(
+                &binary,
+                PAYLOAD_POSITION_PLACEHOLDER.as_bytes(),
+                b' ',
+            ),
+            payload_size: discover_placeholder(&binary, PAYLOAD_SIZE_PLACEHOLDER.as_bytes(), b' '),
+            prelude_position: discover_placeholder(
+                &binary,
+                PRELUDE_POSITION_PLACEHOLDER.as_bytes(),
+                b' ',
+            ),
+            prelude_size: discover_placeholder(&binary, PRELUDE_SIZE_PLACEHOLDER.as_bytes(), b' '),
+        };
+        assert_eq!(parallel, serial);
+        let real_start = PARALLEL_DISCOVERY_MIN_LEN + b"'// PAYLOAD_SIZE //';".len();
+        assert_eq!(
+            parallel.bakery.map(|placeholder| placeholder.position),
+            Some(real_start)
+        );
+        assert_eq!(
+            parallel
+                .payload_size
+                .map(|placeholder| placeholder.position),
+            Some(real_start + bakery.len() + PAYLOAD_POSITION_PLACEHOLDER.len())
+        );
+    }
+
+    #[test]
+    fn settling_prefix_placeholders_matches_full_image_discovery() {
+        let full = binary_with_placeholders();
+        let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            // Everything final inside the prefix; payload copies are ignored.
+            (full.clone(), full.clone()),
+            // Prefix holds only quoted literals; the real sites are in the payload.
+            (
+                b"x'// PAYLOAD_SIZE //'// PRELUDE_SIZE //".to_vec(),
+                full.clone(),
+            ),
+            // Quoted literal in the prefix and no later occurrence anywhere.
+            (b"x'// PAYLOAD_POSITION //".to_vec(), b"tail".to_vec()),
+            // Placeholder straddling the prefix/payload boundary.
+            (b"abc// PRELUDE_".to_vec(), b"SIZE //rest".to_vec()),
+            // Nothing in the prefix at all.
+            (b"plain".to_vec(), full.clone()),
+            (Vec::new(), Vec::new()),
+        ];
+        for (prefix, payload) in cases {
+            let mut image = prefix.clone();
+            image.extend_from_slice(&payload);
+            assert_eq!(
+                settle_placeholders(discover_placeholder_array(&prefix), &image),
+                discover_placeholders(&image),
+                "prefix {:?}",
+                String::from_utf8_lossy(&prefix)
+            );
+        }
     }
 
     fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
