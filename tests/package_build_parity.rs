@@ -354,11 +354,11 @@ fn file_input_preserves_entry_directory_without_bundling_siblings()
         "%VIRTUAL_FILESYSTEM%\n%DEFAULT_ENTRYPOINT%\n%SYMLINKS%\n%DICT%\n%DOCOMPRESS%",
     )?;
 
-    let image = String::from_utf8_lossy(&build.outputs[0].image.bytes);
-    assert!(image.contains("\"/snapshot/test-50-api/test-x-index.js\""));
-    assert!(image.contains("\"/snapshot/test-50-api\""));
-    assert!(!image.contains("\"/snapshot/test-x-index.js\""));
-    assert!(!image.contains("\"/snapshot/test-50-api/main.js\""));
+    let vfs = &build.outputs[0].image.manifest.vfs;
+    assert!(vfs.contains_key("/snapshot/test-50-api/test-x-index.js"));
+    assert!(vfs.contains_key("/snapshot/test-50-api"));
+    assert!(!vfs.contains_key("/snapshot/test-x-index.js"));
+    assert!(!vfs.contains_key("/snapshot/test-50-api/main.js"));
 
     std::fs::remove_file(output)?;
     Ok(())
@@ -828,9 +828,9 @@ fn node_modules_file_input_synthesizes_intermediate_snapshot_directories()
         "%VIRTUAL_FILESYSTEM%\n%DEFAULT_ENTRYPOINT%\n%SYMLINKS%\n%DICT%\n%DOCOMPRESS%",
     )?;
 
-    let image = String::from_utf8_lossy(&build.outputs[0].image.bytes);
-    assert!(image.contains("\"/snapshot/node_modules\""));
-    assert!(image.contains("\"/snapshot/node_modules/alpha/beta.js\""));
+    let vfs = &build.outputs[0].image.manifest.vfs;
+    assert!(vfs.contains_key("/snapshot/node_modules"));
+    assert!(vfs.contains_key("/snapshot/node_modules/alpha/beta.js"));
 
     std::fs::remove_file(output)?;
     Ok(())
@@ -860,11 +860,11 @@ fn escaped_dependency_falls_back_to_common_snapshot_denominator()
         "%VIRTUAL_FILESYSTEM%\n%DEFAULT_ENTRYPOINT%\n%SYMLINKS%\n%DICT%\n%DOCOMPRESS%",
     )?;
 
-    let image = String::from_utf8_lossy(&build.outputs[0].image.bytes);
-    assert!(image.contains("\"/snapshot/lib/test-x-index.js\""));
-    assert!(image.contains("\"/snapshot/node_modules\""));
-    assert!(image.contains("\"/snapshot/node_modules/dependency/time-d.node\""));
-    assert!(!image.contains("\"e_modules/dependency/time-d.node\""));
+    let vfs = &build.outputs[0].image.manifest.vfs;
+    assert!(vfs.contains_key("/snapshot/lib/test-x-index.js"));
+    assert!(vfs.contains_key("/snapshot/node_modules"));
+    assert!(vfs.contains_key("/snapshot/node_modules/dependency/time-d.node"));
+    assert!(!vfs.keys().any(|key| key.starts_with("e_modules/")));
 
     std::fs::remove_file(output)?;
     Ok(())

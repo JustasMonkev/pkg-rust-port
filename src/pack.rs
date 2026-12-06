@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::common::StoreKind;
 use crate::error::PkgError;
 use crate::refine::RefinedOutput;
-use crate::walk::FileRecord;
+use crate::walk::{FileRecord, FileStat};
 
 /// One payload stripe generated from a refined record store.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,8 +172,7 @@ fn push_stat(stripes: &mut Vec<Stripe>, snap: &str, record: &FileRecord) -> Resu
             "record '{snap}' has stat store without metadata"
         )));
     };
-    let buffer = serde_json::to_vec(metadata)
-        .map_err(|error| PkgError::Pack(format!("stat json failed for '{snap}': {error}")))?;
+    let buffer = compact_stat_json(metadata).into_bytes();
     stripes.push(Stripe {
         snap: snap.to_owned(),
         store: StoreKind::Stat,
@@ -181,4 +180,20 @@ fn push_stat(stripes: &mut Vec<Stripe>, snap: &str, record: &FileRecord) -> Resu
         buffer: Some(buffer),
     });
     Ok(())
+}
+
+/// Serialize a stat record as `[flags,size,mode]`.
+///
+/// Upstream pkg stores the object
+/// `{"isFileValue":...,"isDirectoryValue":...,"isSocketValue":...,"isSymbolicLinkValue":...,"size":...,"mode":...}`
+/// (about 120 bytes per entry). The runtime prelude's `parseStat` expands this
+/// array back into exactly that object (same keys, order and values) before
+/// `restore()`, so `fs.stat` results are unchanged. Flag bits: 1 file,
+/// 2 directory, 4 socket, 8 symbolic link.
+fn compact_stat_json(metadata: &FileStat) -> String {
+    let flags = u8::from(metadata.is_file)
+        | (u8::from(metadata.is_directory) << 1)
+        | (u8::from(metadata.is_socket) << 2)
+        | (u8::from(metadata.is_symbolic_link) << 3);
+    format!("[{flags},{},{}]", metadata.size, metadata.mode)
 }

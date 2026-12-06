@@ -38,6 +38,22 @@ fn builds_uncompressed_vfs_manifest_from_packed_stripes() -> Result<(), PkgError
 }
 
 #[test]
+fn identical_stripes_share_one_payload_copy() -> Result<(), PkgError> {
+    let mut packed = packed_content_and_stat("/a/index.js", b"module.exports = 1;");
+    let copy = packed_content_and_stat("/b/index.js", b"module.exports = 1;");
+    packed.stripes.extend(copy.stripes);
+    let manifest = produce_manifest(packed, Compression::None, PathStyle::Posix)?;
+
+    let first = &manifest.vfs["/snapshot/a/index.js"];
+    let second = &manifest.vfs["/snapshot/b/index.js"];
+    assert_eq!(first, second);
+    let content = &first[&StoreKind::Content.as_index()];
+    let stat = &first[&StoreKind::Stat.as_index()];
+    assert_eq!(manifest.payload_size, content.size + stat.size);
+    Ok(())
+}
+
+#[test]
 fn snapshotifies_symlinks_in_manifest() -> Result<(), PkgError> {
     let mut packed = packed_content_and_stat("/real.js", b"module.exports = 1;");
     packed
@@ -184,9 +200,11 @@ fn renders_prelude_placeholders_from_manifest() -> Result<(), PkgError> {
         &manifest,
     )?;
 
-    assert!(rendered.contains(r#""/snapshot/test-x-index.js""#));
-    assert!(rendered.contains(r#""1":["#));
-    assert!(rendered.contains(r#""3":["#));
+    // The VFS is a compact expression (see `manifest_vfs_source`): the key
+    // is front-coded and the content (store 1) + stat (store 3) pointers are
+    // written as mask 0b1010 followed by their sequential sizes.
+    assert!(rendered.contains("pkgVfs"));
+    assert!(rendered.contains(r#"[0,"/snapshot/test-x-index.js"],[10,18,2]"#));
     assert!(rendered.contains(r#""/snapshot/test-x-index.js""#));
     assert!(rendered.contains("{}"));
     assert!(!rendered.ends_with('\n'));
