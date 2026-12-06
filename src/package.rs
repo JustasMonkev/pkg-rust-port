@@ -190,7 +190,11 @@ pub fn build_package_with_provider(
             packed,
             prelude_template,
             ProducerBuildOptions {
-                compression: plan.compression,
+                compression: crate::compress::PayloadCodec::new(
+                    plan.compression,
+                    plan.compression_level,
+                )
+                .map_err(|error| PkgError::Cli(error.to_string()))?,
                 style: planned.path_style,
                 bakery: bakery_from_bakes(&plan.bakes),
                 bakes: &plan.bakes,

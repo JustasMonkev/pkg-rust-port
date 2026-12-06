@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::common::{PathStyle, StoreKind, snapshotify};
-use crate::compress::Compression as PayloadCompression;
+use crate::compress::{Compression as PayloadCompression, PayloadCodec};
 use crate::error::PkgError;
 use crate::fabricate::{FabricateRequest, FabricatorPool};
 use crate::pack::{PackedOutput, Stripe};
@@ -118,8 +118,15 @@ pub fn produce_manifest(
     style: PathStyle,
 ) -> Result<ProducerManifest, PkgError> {
     let native_addons = NativeAddonOptions::default();
-    let (manifest, _payload, warnings) =
-        build_manifest_and_payload(packed, compression, style, None, &[], false, &native_addons)?;
+    let (manifest, _payload, warnings) = build_manifest_and_payload(
+        packed,
+        compression.into(),
+        style,
+        None,
+        &[],
+        false,
+        &native_addons,
+    )?;
     fail_on_hidden_bytecode_warnings(&warnings)?;
     Ok(manifest)
 }
@@ -178,7 +185,7 @@ pub fn produce_executable_image(
         packed,
         prelude_template,
         ProducerBuildOptions {
-            compression,
+            compression: compression.into(),
             style,
             bakery,
             bakes: &[],
@@ -246,7 +253,7 @@ pub fn write_executable_image(
         packed,
         prelude_template,
         ProducerBuildOptions {
-            compression,
+            compression: compression.into(),
             style,
             bakery,
             bakes: &[],
@@ -258,7 +265,7 @@ pub fn write_executable_image(
 }
 
 pub(crate) struct ProducerBuildOptions<'a> {
-    pub(crate) compression: PayloadCompression,
+    pub(crate) compression: PayloadCodec,
     pub(crate) style: PathStyle,
     pub(crate) bakery: Vec<u8>,
     pub(crate) bakes: &'a [String],
@@ -459,13 +466,14 @@ fn write_produced_executable(output: &Path, produced: &ProducedExecutable) -> Re
 
 fn build_manifest_and_payload(
     packed: PackedOutput,
-    compression: PayloadCompression,
+    codec: PayloadCodec,
     style: PathStyle,
     fabricator_path: Option<&Path>,
     bakes: &[String],
     fallback_to_source: bool,
     native_addons: &NativeAddonOptions,
 ) -> Result<(ProducerManifest, Vec<u8>, Vec<PackageWarning>), PkgError> {
+    let compression = codec.compression();
     // Phase 1 (sequential): snapshotify paths and read stripe bytes in stripe
     // order. Reading may run prebuild-install for native addons, so it keeps
     // the sequential side-effect order and stops at the first read error,
@@ -492,7 +500,7 @@ fn build_manifest_and_payload(
     // identical to sequential processing; only scheduling changes.
     let fabricator_pool = FabricatorPool::new();
     let context = StripeContext {
-        compression,
+        codec,
         fabricator_path,
         bakes,
         fallback_to_source,
@@ -1161,7 +1169,7 @@ struct StripeJob {
 
 /// Settings shared by every stripe of one payload build.
 struct StripeContext<'a> {
-    compression: PayloadCompression,
+    codec: PayloadCodec,
     fabricator_path: Option<&'a Path>,
     bakes: &'a [String],
     fallback_to_source: bool,
@@ -1204,7 +1212,7 @@ fn process_stripes(
 ) -> Vec<Result<StripeOutcome, PkgError>> {
     let heavy = jobs
         .iter()
-        .filter(|job| stripe_needs_work(job, context.compression))
+        .filter(|job| stripe_needs_work(job, context.codec.compression()))
         .count();
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -1302,12 +1310,12 @@ fn process_stripe(job: &StripeJob, context: &StripeContext<'_>) -> Result<Stripe
             }
         }
     }
-    let bytes = match context.compression {
+    let bytes = match context.codec.compression() {
         PayloadCompression::None => fabricated,
-        compression => {
+        _ => {
             let input = fabricated.as_deref().unwrap_or(&job.raw);
             let mut compressed = Vec::new();
-            append_payload(&mut compressed, input, compression)?;
+            append_payload(&mut compressed, input, context.codec)?;
             Some(compressed)
         }
     };
@@ -1477,52 +1485,9 @@ fn restore_native_backup(backup: &Path, node_file: &Path) -> Result<(), PkgError
 fn append_payload(
     payload: &mut Vec<u8>,
     bytes: &[u8],
-    compression: PayloadCompression,
+    codec: PayloadCodec,
 ) -> Result<(), PkgError> {
-    match compression {
-        PayloadCompression::None => {
-            payload.extend_from_slice(bytes);
-            Ok(())
-        }
-        PayloadCompression::Gzip => {
-            let mut encoder =
-                flate2::write::GzEncoder::new(payload, flate2::Compression::default());
-            encoder
-                .write_all(bytes)
-                .map_err(|error| PkgError::Pack(format!("gzip write failed: {error}")))?;
-            encoder
-                .finish()
-                .map_err(|error| PkgError::Pack(format!("gzip finish failed: {error}")))?;
-            Ok(())
-        }
-        PayloadCompression::Brotli => {
-            // DECISION: Node's `createBrotliCompress()` uses zlib's default Brotli
-            // parameters. The Rust port uses the standard max-quality/window
-            // defaults exposed by the `brotli` crate until fixture parity
-            // requires tuning.
-            let mut reader = brotli::CompressorReader::new(bytes, 4096, 11, 22);
-            reader
-                .read_to_end(payload)
-                .map_err(|error| PkgError::Pack(format!("brotli compression failed: {error}")))?;
-            Ok(())
-        }
-        PayloadCompression::Zstd => {
-            // DECISION: the JS producer compresses through Node's
-            // `createZstdCompress()` and therefore needs a Node >= 22.15 build
-            // host; the Rust port encodes natively with libzstd at the same
-            // default level (3), so only the produced binary keeps the
-            // Node >= 22.15 requirement (enforced by the runtime prelude).
-            let mut encoder = zstd::stream::write::Encoder::new(payload, 3)
-                .map_err(|error| PkgError::Pack(format!("zstd encoder failed: {error}")))?;
-            encoder
-                .write_all(bytes)
-                .map_err(|error| PkgError::Pack(format!("zstd write failed: {error}")))?;
-            encoder
-                .finish()
-                .map_err(|error| PkgError::Pack(format!("zstd finish failed: {error}")))?;
-            Ok(())
-        }
-    }
+    codec.encode_into(payload, bytes).map_err(PkgError::Pack)
 }
 
 #[cfg(all(test, unix))]
@@ -1763,7 +1728,7 @@ process.stdin.resume();
             },
             "%VIRTUAL_FILESYSTEM%\n%DEFAULT_ENTRYPOINT%\n%SYMLINKS%\n%DICT%\n%DOCOMPRESS%",
             ProducerBuildOptions {
-                compression: PayloadCompression::None,
+                compression: PayloadCompression::None.into(),
                 style: PathStyle::Posix,
                 bakery: Vec::new(),
                 bakes: &bakes,
@@ -1835,7 +1800,7 @@ process.stdin.resume();
             },
             "%VIRTUAL_FILESYSTEM%\n%DEFAULT_ENTRYPOINT%\n%SYMLINKS%\n%DICT%\n%DOCOMPRESS%",
             ProducerBuildOptions {
-                compression: PayloadCompression::None,
+                compression: PayloadCompression::None.into(),
                 style: PathStyle::Posix,
                 bakery: Vec::new(),
                 bakes: &[],
@@ -1914,7 +1879,7 @@ process.stdin.resume();
             },
             "%VIRTUAL_FILESYSTEM%\n%DEFAULT_ENTRYPOINT%\n%SYMLINKS%\n%DICT%\n%DOCOMPRESS%",
             ProducerBuildOptions {
-                compression: PayloadCompression::None,
+                compression: PayloadCompression::None.into(),
                 style: PathStyle::Posix,
                 bakery: Vec::new(),
                 bakes: &[],
@@ -2014,7 +1979,7 @@ process.stdin.resume();
             append_payload(
                 &mut payload,
                 stripe.buffer.as_deref().unwrap_or_default(),
-                compression,
+                compression.into(),
             )?;
             let size = payload.len() as u64 - offset;
             vfs.entry(dictionary.make_key(compression, &snap))
@@ -2044,7 +2009,7 @@ process.stdin.resume();
                         symlinks: BTreeMap::new(),
                         stripes,
                     },
-                    compression,
+                    compression.into(),
                     PathStyle::Posix,
                     None,
                     &[],
@@ -2094,7 +2059,7 @@ process.stdin.resume();
                 symlinks: BTreeMap::new(),
                 stripes,
             },
-            PayloadCompression::Gzip,
+            PayloadCompression::Gzip.into(),
             PathStyle::Posix,
             None,
             &[],
@@ -2275,7 +2240,7 @@ process.stdin.resume();
             },
             "%VIRTUAL_FILESYSTEM%\n%DEFAULT_ENTRYPOINT%\n%SYMLINKS%\n%DICT%\n%DOCOMPRESS%",
             ProducerBuildOptions {
-                compression: PayloadCompression::None,
+                compression: PayloadCompression::None.into(),
                 style: PathStyle::Posix,
                 bakery: Vec::new(),
                 bakes: &[],
