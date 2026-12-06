@@ -188,6 +188,8 @@ pub struct PkgConfig {
     pub no_dictionary: Option<StringOrList>,
     /// Config-file equivalent of `--options` (baked v8 options).
     pub options: Option<StringOrList>,
+    /// Config-file equivalent of `--exclude-dev-files`.
+    pub exclude_dev_files: Option<bool>,
 }
 
 /// Config value accepted as either a comma-joined string or a string list.

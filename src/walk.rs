@@ -156,6 +156,11 @@ pub struct WalkerParams {
     pub no_dictionary: Vec<String>,
     /// Top-level config `ignore` glob patterns; matching files are skipped.
     pub ignore: Vec<String>,
+    /// Drop non-runtime files (TypeScript sources and declarations, source
+    /// maps, Markdown, changelogs, test/example/docs directories, editor and
+    /// CI dotfiles) that dependency packages pull in only through their
+    /// `package.json` `files` list (`--exclude-dev-files`).
+    pub exclude_dev_files: bool,
 }
 
 impl WalkerParams {
@@ -256,6 +261,25 @@ impl WalkerParams {
         S: Into<String>,
     {
         self.ignore = patterns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Drop non-runtime files that dependencies list in `package.json`
+    /// `files` (`--exclude-dev-files`).
+    ///
+    /// Files reached through `require`/`import` detection, `package.json`
+    /// files, `.node` addons, `LICENSE`-style notices, pkg `assets`/`scripts`,
+    /// and the top-level project's own files are never dropped.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let params = pkg_rust::WalkerParams::new().with_exclude_dev_files(true);
+    /// assert!(params.exclude_dev_files);
+    /// ```
+    #[must_use]
+    pub fn with_exclude_dev_files(mut self, exclude: bool) -> Self {
+        self.exclude_dev_files = exclude;
         self
     }
 }
@@ -448,6 +472,14 @@ pub enum PackageWarning {
         /// Requested module/path alias.
         alias: String,
     },
+    /// `--exclude-dev-files` skipped non-runtime files from dependency
+    /// `files` lists (debug-only summary).
+    ExcludedDevFiles {
+        /// Number of files skipped.
+        count: usize,
+        /// Total size of the skipped files in bytes.
+        bytes: u64,
+    },
 }
 
 impl PackageWarning {
@@ -502,6 +534,9 @@ impl PackageWarning {
                 format!("Malformed requirement for '{alias}'")
             }
             Self::CannotFindModule { alias } => format!("Cannot find module '{alias}'"),
+            Self::ExcludedDevFiles { count, bytes } => format!(
+                "--exclude-dev-files skipped {count} non-runtime dependency files ({bytes} bytes)"
+            ),
         }
     }
 
@@ -527,7 +562,7 @@ impl PackageWarning {
             | Self::EsmTransform { .. }
             | Self::BytecodeFallbackToSource { .. } => false,
             Self::CannotResolve { debug, .. } | Self::MalformedRequirement { debug, .. } => *debug,
-            Self::CannotFindModule { .. } => true,
+            Self::CannotFindModule { .. } | Self::ExcludedDevFiles { .. } => true,
         }
     }
 }
@@ -601,6 +636,8 @@ struct WalkerState {
     public_packages: Vec<String>,
     no_dictionary: Vec<String>,
     ignore: Vec<String>,
+    exclude_dev_files: bool,
+    excluded_dev_files: (usize, u64),
     custom_dictionaries: BTreeMap<String, DictionaryEntry>,
     activated_packages: BTreeSet<PathBuf>,
     patches: BTreeMap<PathBuf, Vec<PatchOp>>,
@@ -731,6 +768,8 @@ impl WalkerState {
             public_packages,
             no_dictionary,
             ignore,
+            exclude_dev_files: false,
+            excluded_dev_files: (0, 0),
             custom_dictionaries,
             activated_packages: BTreeSet::new(),
             patches: BTreeMap::new(),
@@ -760,6 +799,12 @@ impl WalkerState {
             });
             self.prefetch_for(&task);
             self.step(task)?;
+        }
+        let (count, bytes) = self.excluded_dev_files;
+        if count > 0 {
+            self.output
+                .warnings
+                .push(PackageWarning::ExcludedDevFiles { count, bytes });
         }
         Ok(self.output)
     }
@@ -1024,8 +1069,22 @@ impl WalkerState {
             return Ok(());
         }
 
+        // `--exclude-dev-files` only filters dependency `files` entries: the
+        // top-level project's own files and explicit pkg config stay intact.
+        let dev_filter_base = (self.exclude_dev_files && !marker.top_level)
+            .then(|| canonicalize_or_self(&mut self.fs, base_dir));
         for file in expand_config_strings(&mut self.fs, &marker.package.files, base_dir)? {
             if self.fs.is_file(&file) {
+                if let Some(package_dir) = dev_filter_base.as_deref()
+                    && file
+                        .strip_prefix(package_dir)
+                        .is_ok_and(|relative| is_dev_file(&path_to_slash_string(relative)))
+                {
+                    let size = fs::metadata(&file).map_or(0, |metadata| metadata.len());
+                    self.excluded_dev_files.0 += 1;
+                    self.excluded_dev_files.1 += size;
+                    continue;
+                }
                 let store = if marker.top_level && is_javascript_file(&file) {
                     StoreKind::Blob
                 } else {
@@ -1509,6 +1568,7 @@ fn walk_with_prefetch(
     } else {
         custom_dictionaries_from_marker(&marker)
     };
+    let exclude_dev_files = params.exclude_dev_files;
     let mut state = WalkerState::new(
         root,
         params.public_toplevel,
@@ -1518,6 +1578,7 @@ fn walk_with_prefetch(
         custom_dictionaries,
     );
     state.prefetch = prefetch;
+    state.exclude_dev_files = exclude_dev_files;
     state.append(entrypoint, StoreKind::Blob, marker.clone());
     if let Some(addition) = addition {
         let addition = canonicalize_or_self(&mut state.fs, &addition);
@@ -1840,6 +1901,88 @@ fn normalized_config_pattern(pattern: &str) -> Option<&str> {
     Some(normalized)
 }
 
+/// Package-relative directory names (case-insensitive) whose contents
+/// `--exclude-dev-files` drops from dependency `files` lists.
+const DEV_DIRECTORIES: &[&str] = &[
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "example",
+    "examples",
+    "docs",
+    ".github",
+    ".circleci",
+    ".vscode",
+    ".idea",
+];
+
+/// Editor, lint, and CI dotfiles (case-insensitive basename prefixes).
+const DEV_DOTFILE_PREFIXES: &[&str] = &[
+    ".editorconfig",
+    ".eslintrc",
+    ".eslintignore",
+    ".prettierrc",
+    ".prettierignore",
+    ".jshintrc",
+    ".jscsrc",
+    ".gitattributes",
+    ".gitignore",
+    ".gitmodules",
+    ".npmignore",
+    ".travis.yml",
+    ".nycrc",
+    ".mocharc",
+    ".c8rc",
+    ".taprc",
+    ".airtap.yml",
+    ".zuul.yml",
+    ".coveralls.yml",
+    ".codecov.yml",
+];
+
+/// Whether a package-relative path (slash-separated) is a non-runtime file
+/// for `--exclude-dev-files`.
+///
+/// The list is deliberately conservative: TypeScript sources and declarations
+/// (Node refuses to run `.ts` under `node_modules`), source maps, build info,
+/// Markdown, changelogs, test/example/docs directories, and editor/CI
+/// dotfiles. `package.json`, `.node` addons, and license/notice files
+/// (`LICENSE`, `COPYING`, `NOTICE`, ...) are always kept.
+fn is_dev_file(relative: &str) -> bool {
+    let components = pattern_components(relative);
+    let Some((name, directories)) = components.split_last() else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    if name == "package.json" || name.ends_with(".node") {
+        return false;
+    }
+    if directories
+        .iter()
+        .any(|directory| DEV_DIRECTORIES.contains(&directory.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    if DEV_DOTFILE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return true;
+    }
+    let (stem, extension) = match name.split_once('.') {
+        Some((stem, _)) => (stem, name.rsplit_once('.').map_or("", |(_, ext)| ext)),
+        None => (name.as_str(), ""),
+    };
+    if matches!(
+        extension,
+        "ts" | "cts" | "mts" | "tsx" | "map" | "tsbuildinfo" | "md" | "markdown"
+    ) {
+        return true;
+    }
+    matches!(stem, "changelog" | "changes" | "history") && matches!(extension, "" | "txt" | "rst")
+}
+
 fn collect_files_recursive(fs: &mut FsCache, directory: &Path) -> Result<Vec<PathBuf>, PkgError> {
     let mut files = Vec::new();
     collect_files_recursive_into(fs, directory, &mut files)?;
@@ -2158,7 +2301,7 @@ fn is_socket(_metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Marker, WalkOutput, WalkerParams, walk_with_prefetch};
+    use super::{Marker, WalkOutput, WalkerParams, is_dev_file, walk_with_prefetch};
     use crate::config::PackageJson;
     use std::path::{Path, PathBuf};
 
@@ -2257,5 +2400,67 @@ mod tests {
             .ok_or("dependency body missing")?;
         assert!(String::from_utf8(body)?.contains("PATCHED"));
         Ok(())
+    }
+
+    #[test]
+    fn dev_file_matcher_drops_non_runtime_files() {
+        for path in [
+            "index.d.ts",
+            "types/index.d.cts",
+            "types/index.d.mts",
+            "types/index.d.ts.map",
+            "dist/axios.min.js.map",
+            "src/index.ts",
+            "src/util.mts",
+            "src/view.tsx",
+            "tsconfig.tsbuildinfo",
+            "README.md",
+            "docs/guide.markdown",
+            "CHANGELOG",
+            "History.txt",
+            "CHANGES.rst",
+            "test/index.js",
+            "lib/tests/fixture.json",
+            "__tests__/a.js",
+            "__mocks__/fs.js",
+            "Examples/demo.js",
+            "docs/api.html",
+            ".github/workflows/ci.yml",
+            ".eslintrc.json",
+            ".npmignore",
+            ".travis.yml",
+            ".editorconfig",
+        ] {
+            assert!(is_dev_file(path), "{path} should be a dev file");
+        }
+    }
+
+    #[test]
+    fn dev_file_matcher_keeps_runtime_files() {
+        for path in [
+            "index.js",
+            "lib/history.js",
+            "lib/changes.js",
+            "dist/cjs/index.cjs",
+            "esm/index.mjs",
+            "schemas/plugin.json",
+            "locale/de.js",
+            "testing/index.js",
+            "lib/testUtils.js",
+            "LICENSE",
+            "LICENSE.txt",
+            "NOTICE.txt",
+            "COPYING",
+            "package.json",
+            "test/package.json",
+            "build/Release/addon.node",
+            "test/addon.node",
+            "data/words.txt",
+            "templates/page.html",
+            ".babelrc",
+            "",
+        ] {
+            assert!(!is_dev_file(path), "{path} should be kept");
+        }
     }
 }

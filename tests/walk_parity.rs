@@ -938,3 +938,68 @@ fn package_relative_ignore_patterns_match_without_leading_globstar()
     }));
     Ok(())
 }
+
+#[test]
+fn exclude_dev_files_drops_only_dependency_files_list_entries() -> Result<(), PkgError> {
+    let fixture_dir = PathBuf::from("test/test-90-exclude-dev-files");
+    let dep = fixture_dir.join("node_modules/dev-files-dep");
+    let assets_dep = fixture_dir.join("node_modules/dev-files-assets-dep");
+    let walk_with = |exclude: bool| {
+        walk(
+            Marker::from_package_path(fixture_dir.join("package.json"))?,
+            fixture_dir.join("test-x-index.js"),
+            None,
+            WalkerParams::new()
+                .with_root(&fixture_dir)
+                .with_exclude_dev_files(exclude),
+        )
+    };
+    let dev_files = [
+        "index.d.ts",
+        "lib/index.js.map",
+        "README.md",
+        "CHANGELOG.md",
+        "src/index.ts",
+        "test/check.js",
+        "docs/index.html",
+    ];
+    let is_summary = |warning: &pkg_rust::PackageWarning| {
+        matches!(warning, pkg_rust::PackageWarning::ExcludedDevFiles { .. })
+    };
+
+    let baseline = walk_with(false)?;
+    for file in dev_files {
+        assert!(
+            baseline.contains_store(dep.join(file), StoreKind::Content),
+            "{file} should ship by default"
+        );
+    }
+    assert!(!baseline.warnings.iter().any(is_summary));
+
+    let trimmed = walk_with(true)?;
+    for file in dev_files {
+        assert!(
+            trimmed.record(dep.join(file)).is_none(),
+            "{file} should be dropped with --exclude-dev-files"
+        );
+    }
+    // Runtime data, notices, package metadata, and require-reached files in
+    // dev-looking directories stay.
+    assert!(trimmed.contains_store(dep.join("lib/data.txt"), StoreKind::Content));
+    assert!(trimmed.contains_store(dep.join("LICENSE"), StoreKind::Content));
+    assert!(trimmed.contains_store(dep.join("package.json"), StoreKind::Content));
+    assert!(trimmed.contains_store(dep.join("lib/index.js"), StoreKind::Blob));
+    assert!(trimmed.contains_store(dep.join("test/shared.js"), StoreKind::Blob));
+    // Explicit dependency pkg `assets` and the top-level project's own files
+    // are never filtered.
+    assert!(trimmed.contains_store(assets_dep.join("types/index.d.ts"), StoreKind::Content));
+    assert!(trimmed.contains_store(assets_dep.join("README.md"), StoreKind::Content));
+    assert!(trimmed.contains_store(fixture_dir.join("notes.md"), StoreKind::Content));
+    // The seven dev files plus `test/shared.js`, which the `files` filter
+    // skips but `require` detection adds back.
+    assert!(trimmed.warnings.iter().any(|warning| matches!(
+        warning,
+        pkg_rust::PackageWarning::ExcludedDevFiles { count: 8, .. }
+    )));
+    Ok(())
+}
