@@ -1,0 +1,10 @@
+{
+  "name": "test-90-exclude-dev-files",
+  "version": "1.0.0",
+  "bin": "test-x-index.js",
+  "files": ["test-x-index.js", "notes.md"],
+  "dependencies": {
+    "dev-files-assets-dep": "1.0.0",
+    "dev-files-dep": "1.0.0"
+  }
+}

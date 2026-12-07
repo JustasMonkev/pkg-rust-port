@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -315,8 +315,8 @@ impl TargetBinaryProvider for PkgFetchCache {
 
         let fetched = self.binary_path(target, BinaryKind::Fetched)?;
         if fetched.is_file() {
-            let bytes = read_binary(&fetched)?;
-            if sha256_hex(&bytes) == expected_hash(target)? {
+            let (bytes, actual_hash) = read_binary_with_sha256(&fetched)?;
+            if actual_hash == expected_hash(target)? {
                 return Ok(TargetBinary::from_bytes(bytes).with_path(fetched));
             }
             fs::remove_file(&fetched).map_err(|source| PkgError::Io {
@@ -358,6 +358,57 @@ impl TargetBinaryProvider for PkgFetchCache {
     }
 }
 
+/// Provider wrapper that serves a base binary a second time from memory.
+///
+/// With bytecode enabled, the CLI requests the host target's base binary twice
+/// per output: once as the output base and once as the bytecode fabricator.
+/// Without this wrapper the ~75 MB file is re-read and re-hashed for the second
+/// request. Targets listed in `reuse` keep one copy of their first result,
+/// which the next request for the same target takes (and removes); every other
+/// request goes straight to the inner provider. The stashed copy is the very
+/// artifact the inner provider already verified, so verification guarantees
+/// are unchanged.
+pub(crate) struct ReusingBinaryProvider<'a, P> {
+    inner: &'a P,
+    reuse: Vec<NodeTarget>,
+    stash: std::sync::Mutex<Vec<(NodeTarget, TargetBinary)>>,
+}
+
+impl<'a, P: TargetBinaryProvider> ReusingBinaryProvider<'a, P> {
+    /// Wrap `inner`, stashing the first artifact fetched for each target in
+    /// `reuse` so one later request for that target is served from memory.
+    pub(crate) fn new(inner: &'a P, reuse: Vec<NodeTarget>) -> Self {
+        Self {
+            inner,
+            reuse,
+            stash: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<P: TargetBinaryProvider> TargetBinaryProvider for ReusingBinaryProvider<'_, P> {
+    fn binary_for(&self, target: &NodeTarget) -> Result<Vec<u8>, PkgError> {
+        self.binary_artifact_for(target)
+            .map(|binary| binary.bytes().to_vec())
+    }
+
+    fn binary_artifact_for(&self, target: &NodeTarget) -> Result<TargetBinary, PkgError> {
+        if !self.reuse.contains(target) {
+            return self.inner.binary_artifact_for(target);
+        }
+        if let Ok(mut stash) = self.stash.lock()
+            && let Some(index) = stash.iter().position(|(stashed, _)| stashed == target)
+        {
+            return Ok(stash.swap_remove(index).1);
+        }
+        let binary = self.inner.binary_artifact_for(target)?;
+        if let Ok(mut stash) = self.stash.lock() {
+            stash.push((target.clone(), binary.clone()));
+        }
+        Ok(binary)
+    }
+}
+
 impl PkgFetchCache {
     fn read_built_artifact(
         &self,
@@ -381,11 +432,103 @@ fn read_binary(path: &Path) -> Result<Vec<u8>, PkgError> {
     })
 }
 
+/// Chunk size for overlapped read + hash of cached base binaries.
+const READ_HASH_CHUNK: usize = 1 << 20;
+
+/// Read `path` fully and return its bytes together with their SHA-256 hex
+/// digest.
+///
+/// Base binaries are ~75 MB, so reading them and then hashing them serially
+/// costs two full passes. Instead the file is read in chunks into one
+/// preallocated buffer while a scoped helper thread hashes each chunk as soon
+/// as it is filled, overlapping disk/page-cache copies with SHA-256. The digest
+/// always covers exactly the returned bytes, so verification strength is
+/// unchanged.
+fn read_binary_with_sha256(path: &Path) -> Result<(Vec<u8>, String), PkgError> {
+    let io_error = |source| PkgError::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    let mut file = fs::File::open(path).map_err(io_error)?;
+    let expected_len = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| usize::try_from(metadata.len()).ok())
+        .unwrap_or(0);
+    let mut bytes = vec![0_u8; expected_len];
+    let (filled, mut hasher) = std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel::<&[u8]>();
+        let hasher = scope.spawn(move || {
+            let mut hasher = Sha256::new();
+            for chunk in receiver {
+                hasher.update(chunk);
+            }
+            hasher
+        });
+        let read_result = read_chunks_into(&mut file, &mut bytes, |chunk| {
+            // A send only fails if the hasher thread is gone, which is
+            // detected when joining it below.
+            let _ignored = sender.send(chunk);
+        });
+        drop(sender);
+        let hasher = hasher.join();
+        match (read_result, hasher) {
+            (Ok(filled), Ok(hasher)) => Ok((filled, hasher)),
+            (Err(source), _) => Err(io_error(source)),
+            (Ok(_), Err(_panic)) => Err(PkgError::Fetch(format!(
+                "hashing {} failed: hasher thread panicked",
+                path.display()
+            ))),
+        }
+    })?;
+    bytes.truncate(filled);
+    if filled == expected_len {
+        // The file may have grown since its metadata was read; pick up any
+        // trailing bytes so the result matches a plain `fs::read`.
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(io_error)?;
+        hasher.update(&tail);
+        bytes.extend_from_slice(&tail);
+    }
+    Ok((bytes, hex_digest(&hasher.finalize())))
+}
+
+/// Fill `buffer` from `reader` chunk by chunk, handing each completed chunk to
+/// `on_chunk`. Returns the number of bytes read; fewer than `buffer.len()`
+/// means EOF was reached early.
+fn read_chunks_into<'buf>(
+    reader: &mut impl Read,
+    buffer: &'buf mut [u8],
+    mut on_chunk: impl FnMut(&'buf [u8]),
+) -> std::io::Result<usize> {
+    let mut filled = 0;
+    for chunk in buffer.chunks_mut(READ_HASH_CHUNK) {
+        let mut chunk_filled = 0;
+        while chunk_filled < chunk.len() {
+            match reader.read(&mut chunk[chunk_filled..]) {
+                Ok(0) => break,
+                Ok(read) => chunk_filled += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        filled += chunk_filled;
+        let complete = chunk_filled == chunk.len();
+        let chunk: &'buf [u8] = chunk;
+        on_chunk(&chunk[..chunk_filled]);
+        if !complete {
+            break;
+        }
+    }
+    Ok(filled)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex_digest(&Sha256::digest(bytes))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn expected_hash(target: &NodeTarget) -> Result<String, PkgError> {
@@ -573,6 +716,88 @@ mod tests {
         assert_eq!(fs::read(&fetched)?, body);
         assert_eq!(fs::read_dir(cache.cache_dir())?.count(), 1);
         fs::remove_dir_all(cache.root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn overlapped_read_and_hash_matches_plain_read() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_root("read-hash");
+        fs::create_dir_all(&root)?;
+        for len in [
+            0,
+            1,
+            READ_HASH_CHUNK - 1,
+            READ_HASH_CHUNK,
+            2 * READ_HASH_CHUNK + 17,
+        ] {
+            let body = (0..len)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>();
+            let path = root.join(format!("binary-{len}"));
+            fs::write(&path, &body)?;
+            let (bytes, hash) = read_binary_with_sha256(&path)?;
+            assert_eq!(bytes, body, "bytes for length {len}");
+            assert_eq!(hash, sha256_hex(&body), "hash for length {len}");
+        }
+        assert!(matches!(
+            read_binary_with_sha256(&root.join("missing")),
+            Err(PkgError::Io { .. })
+        ));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_read_handles_short_reads_and_early_eof() -> Result<(), Box<dyn std::error::Error>> {
+        // Yields at most 7 bytes per read, then EOF before the buffer is full.
+        struct Trickle<'a>(&'a [u8]);
+        impl Read for Trickle<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let len = buf.len().min(7).min(self.0.len());
+                let (head, tail) = self.0.split_at(len);
+                buf[..len].copy_from_slice(head);
+                self.0 = tail;
+                Ok(len)
+            }
+        }
+        let source = (0..READ_HASH_CHUNK + 100)
+            .map(|index| (index % 13) as u8)
+            .collect::<Vec<_>>();
+        let mut buffer = vec![0_u8; 2 * READ_HASH_CHUNK];
+        let mut seen = Vec::new();
+        let filled = read_chunks_into(&mut Trickle(&source), &mut buffer, |chunk| {
+            seen.extend_from_slice(chunk);
+        })?;
+        assert_eq!(filled, source.len());
+        assert_eq!(seen, source);
+        assert_eq!(&buffer[..filled], source.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_provider_serves_listed_target_once_from_memory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        impl TargetBinaryProvider for Counting {
+            fn binary_for(&self, _target: &NodeTarget) -> Result<Vec<u8>, PkgError> {
+                let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![u8::try_from(call).unwrap_or(u8::MAX)])
+            }
+        }
+        let inner = Counting(std::sync::atomic::AtomicUsize::new(0));
+        let reused = target()?;
+        let mut other = reused.clone();
+        other.force_build = true;
+        let provider = ReusingBinaryProvider::new(&inner, vec![reused.clone()]);
+
+        // First request fetches and stashes; the second is served from memory.
+        assert_eq!(provider.binary_artifact_for(&reused)?.bytes(), &[0]);
+        assert_eq!(provider.binary_artifact_for(&reused)?.bytes(), &[0]);
+        // The stash is consumed: a third request fetches afresh.
+        assert_eq!(provider.binary_artifact_for(&reused)?.bytes(), &[1]);
+        // Unlisted targets always go to the inner provider.
+        assert_eq!(provider.binary_artifact_for(&other)?.bytes(), &[2]);
+        assert_eq!(provider.binary_for(&other)?, vec![3]);
         Ok(())
     }
 

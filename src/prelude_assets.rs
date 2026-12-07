@@ -19,7 +19,9 @@
 //!
 //! The constants are verbatim copies (verified byte-identical to the hashes
 //! above) except that `%VERSION%` in the bootstrap is substituted at render
-//! time. To regenerate, fetch the files at the commit above and re-embed them
+//! time, and that the bootstrap's blank line before `statFromSnapshotSub` holds
+//! a one-line `parseStat` helper that expands the compact `[flags,size,mode]`
+//! stat stripes written by `pack` into the upstream stat object. To regenerate, fetch the files at the commit above and re-embed them
 //! as raw string constants. The sources are UTF-8 text whose only non-ASCII
 //! characters are typographic punctuation inside comments (no hidden or
 //! bidirectional Unicode).
@@ -1356,16 +1358,16 @@ function payloadFileSync(pointer) {
       return ancestor.statSync.call(fs, foundPath);
     }
   }
-
+  function parseStat(b) { const s = JSON.parse(b); return Array.isArray(s) ? { isFileValue: (s[0] & 1) !== 0, isDirectoryValue: (s[0] & 2) !== 0, isSocketValue: (s[0] & 4) !== 0, isSymbolicLinkValue: (s[0] & 8) !== 0, size: s[1], mode: s[2] } : s; } // pkg-rust: expand compact [flags,size,mode] stat stripes (one line keeps line numbers)
   function statFromSnapshotSub(entityStat, cb) {
     if (cb) {
       payloadFile(entityStat, (error, buffer) => {
         if (error) return cb(error);
-        cb(null, restore(JSON.parse(buffer)));
+        cb(null, restore(parseStat(buffer)));
       });
     } else {
       const buffer = payloadFileSync(entityStat);
-      return restore(JSON.parse(buffer));
+      return restore(parseStat(buffer));
     }
   }
 

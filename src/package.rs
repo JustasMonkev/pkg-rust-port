@@ -169,8 +169,10 @@ pub fn build_package_with_provider(
                 .with_root(&plan.root)
                 .with_public_toplevel(plan.public_toplevel)
                 .with_public_packages(plan.public_packages.clone())
+                .with_public_source_only(plan.public_source_only)
                 .with_no_dictionary(plan.no_dictionary.clone())
-                .with_ignore(plan.ignore.clone()),
+                .with_ignore(plan.ignore.clone())
+                .with_exclude_dev_files(plan.exclude_dev_files),
         )?;
         let output_warnings = walked.warnings.clone();
         warnings.extend(output_warnings.clone());
@@ -188,7 +190,11 @@ pub fn build_package_with_provider(
             packed,
             prelude_template,
             ProducerBuildOptions {
-                compression: plan.compression,
+                compression: crate::compress::PayloadCodec::new(
+                    plan.compression,
+                    plan.compression_level,
+                )
+                .map_err(|error| PkgError::Cli(error.to_string()))?,
                 style: planned.path_style,
                 bakery: bakery_from_bakes(&plan.bakes),
                 bakes: &plan.bakes,

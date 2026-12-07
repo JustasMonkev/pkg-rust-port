@@ -11,6 +11,7 @@ anyhow = "1.0"
 brotli = "8.0.2"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.1.9"
+rayon = "1"
 regex = "1.12.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -29,12 +30,18 @@ swc_ecma_visit = "25.0.0"
 tar = "0.4"
 tempfile = "3.27"
 thiserror = "2.0"
-tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# `rt` only: main.rs builds a current-thread runtime by hand (exec just awaits
+# blocking-pool joins), so neither the multi-thread scheduler nor macros ship.
+tokio = { version = "1.0", features = ["rt"] }
+# No `env-filter`: main.rs parses RUST_LOG into a `Targets` filter (same
+# directive parser) instead of pulling in a regex DFA compiler.
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
-zstd = "0.13.3"
+# Compression only: no legacy-format decoders or dictionary builder.
+zstd = { version = "0.13.3", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1.0", features = ["macros", "rt"] }
 criterion = "0.7"
 
 [lib]
@@ -62,3 +69,107 @@ unimplemented = "deny"
 
 [profile.release]
 strip = "symbols"
+# Fat LTO + a single codegen unit measured ~2-3% less CPU end-to-end on a
+# 5k-file app (and a ~19% smaller binary) at the cost of ~70s extra per
+# incremental release build. Tests build in debug and are unaffected.
+lto = "fat"
+codegen-units = 1
+
+# Size-optimize crates that are cold in the packaging hot path; everything else
+# (swc, brotli, zstd, flate2/miniz_oxide, memchr, serde_json, sha2, rayon,
+# pkg-rust itself) keeps opt-level 3. Measured with fat LTO: -0.79 MB stripped
+# (12.09 -> 11.00 MB together with the feature trims above) and no change in
+# bench.sh CPU time for none/zstd/brotli/bytecode. "z" saved only 64 KB more.
+
+# CLI parsing and logging setup
+[profile.release.package.clap]
+opt-level = "s"
+[profile.release.package.clap_builder]
+opt-level = "s"
+[profile.release.package.clap_lex]
+opt-level = "s"
+[profile.release.package.anstream]
+opt-level = "s"
+[profile.release.package.strsim]
+opt-level = "s"
+[profile.release.package.tracing-subscriber]
+opt-level = "s"
+[profile.release.package.tracing-log]
+opt-level = "s"
+[profile.release.package.nu-ansi-term]
+opt-level = "s"
+[profile.release.package.sharded-slab]
+opt-level = "s"
+
+# base-binary download and SEA (network-bound)
+[profile.release.package.reqwest]
+opt-level = "s"
+[profile.release.package.hyper]
+opt-level = "s"
+[profile.release.package.hyper-util]
+opt-level = "s"
+[profile.release.package.hyper-rustls]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.rustls-webpki]
+opt-level = "s"
+[profile.release.package.ring]
+opt-level = "s"
+[profile.release.package.tokio]
+opt-level = "s"
+[profile.release.package.tokio-rustls]
+opt-level = "s"
+[profile.release.package.tower]
+opt-level = "s"
+[profile.release.package.tower-http]
+opt-level = "s"
+[profile.release.package.http]
+opt-level = "s"
+[profile.release.package.http-body]
+opt-level = "s"
+[profile.release.package.http-body-util]
+opt-level = "s"
+[profile.release.package.httparse]
+opt-level = "s"
+[profile.release.package.url]
+opt-level = "s"
+[profile.release.package.idna]
+opt-level = "s"
+[profile.release.package.idna_adapter]
+opt-level = "s"
+[profile.release.package.icu_collections]
+opt-level = "s"
+[profile.release.package.icu_locale_core]
+opt-level = "s"
+[profile.release.package.icu_normalizer]
+opt-level = "s"
+[profile.release.package.icu_properties]
+opt-level = "s"
+[profile.release.package.icu_provider]
+opt-level = "s"
+[profile.release.package.form_urlencoded]
+opt-level = "s"
+[profile.release.package.serde_urlencoded]
+opt-level = "s"
+[profile.release.package.futures-util]
+opt-level = "s"
+[profile.release.package.futures-channel]
+opt-level = "s"
+[profile.release.package.tar]
+opt-level = "s"
+[profile.release.package.zip]
+opt-level = "s"
+[profile.release.package.Inflector]
+opt-level = "s"
+
+# regex: patterns are compiled a handful of times per run and the hot literal
+# searches run in memchr's SIMD memmem, which keeps opt-level 3
+[profile.release.package.regex]
+opt-level = "s"
+[profile.release.package.regex-automata]
+opt-level = "s"
+[profile.release.package.regex-syntax]
+opt-level = "s"
+[profile.release.package.aho-corasick]
+opt-level = "s"

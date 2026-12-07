@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::common::StoreKind;
 use crate::error::PkgError;
 use crate::refine::RefinedOutput;
-use crate::walk::FileRecord;
+use crate::walk::{FileRecord, FileStat};
 
 /// One payload stripe generated from a refined record store.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -83,9 +83,9 @@ pub fn pack(refined: RefinedOutput, bytecode: bool) -> Result<PackedOutput, PkgE
             }
         }
 
-        push_blob_or_content(&mut stripes, &snap, &record, StoreKind::Blob);
-        push_blob_or_content(&mut stripes, &snap, &record, StoreKind::Content);
-        push_links(&mut stripes, &snap, &record)?;
+        push_blob_or_content(&mut stripes, &snap, &mut record, StoreKind::Blob);
+        push_blob_or_content(&mut stripes, &snap, &mut record, StoreKind::Content);
+        push_links(&mut stripes, &snap, &mut record)?;
         push_stat(&mut stripes, &snap, &record)?;
     }
 
@@ -107,7 +107,7 @@ fn has_any_store(record: &FileRecord) -> bool {
 fn push_blob_or_content(
     stripes: &mut Vec<Stripe>,
     snap: &str,
-    record: &FileRecord,
+    record: &mut FileRecord,
     store: StoreKind,
 ) {
     let enabled = match store {
@@ -119,7 +119,15 @@ fn push_blob_or_content(
         return;
     }
 
-    let (file, buffer) = if let Some(body) = record.body.clone() {
+    // The record is owned by `pack` and dropped after its stripes are built,
+    // so the body moves into the last stripe that needs it; it is only cloned
+    // when a record carries both a blob and a content store.
+    let body = if store == StoreKind::Blob && record.content {
+        record.body.clone()
+    } else {
+        record.body.take()
+    };
+    let (file, buffer) = if let Some(body) = body {
         (None, Some(body))
     } else {
         (Some(record.file.display().to_string()), None)
@@ -133,14 +141,17 @@ fn push_blob_or_content(
     });
 }
 
-fn push_links(stripes: &mut Vec<Stripe>, snap: &str, record: &FileRecord) -> Result<(), PkgError> {
+fn push_links(
+    stripes: &mut Vec<Stripe>,
+    snap: &str,
+    record: &mut FileRecord,
+) -> Result<(), PkgError> {
     if !record.links {
         return Ok(());
     }
 
-    let mut children = record.children.clone();
-    children.dedup();
-    let buffer = serde_json::to_vec(&children)
+    record.children.dedup();
+    let buffer = serde_json::to_vec(&record.children)
         .map_err(|error| PkgError::Pack(format!("links json failed for '{snap}': {error}")))?;
     stripes.push(Stripe {
         snap: snap.to_owned(),
@@ -161,8 +172,7 @@ fn push_stat(stripes: &mut Vec<Stripe>, snap: &str, record: &FileRecord) -> Resu
             "record '{snap}' has stat store without metadata"
         )));
     };
-    let buffer = serde_json::to_vec(metadata)
-        .map_err(|error| PkgError::Pack(format!("stat json failed for '{snap}': {error}")))?;
+    let buffer = compact_stat_json(metadata).into_bytes();
     stripes.push(Stripe {
         snap: snap.to_owned(),
         store: StoreKind::Stat,
@@ -170,4 +180,20 @@ fn push_stat(stripes: &mut Vec<Stripe>, snap: &str, record: &FileRecord) -> Resu
         buffer: Some(buffer),
     });
     Ok(())
+}
+
+/// Serialize a stat record as `[flags,size,mode]`.
+///
+/// Upstream pkg stores the object
+/// `{"isFileValue":...,"isDirectoryValue":...,"isSocketValue":...,"isSymbolicLinkValue":...,"size":...,"mode":...}`
+/// (about 120 bytes per entry). The runtime prelude's `parseStat` expands this
+/// array back into exactly that object (same keys, order and values) before
+/// `restore()`, so `fs.stat` results are unchanged. Flag bits: 1 file,
+/// 2 directory, 4 socket, 8 symbolic link.
+fn compact_stat_json(metadata: &FileStat) -> String {
+    let flags = u8::from(metadata.is_file)
+        | (u8::from(metadata.is_directory) << 1)
+        | (u8::from(metadata.is_socket) << 2)
+        | (u8::from(metadata.is_symbolic_link) << 3);
+    format!("[{flags},{},{}]", metadata.size, metadata.mode)
 }

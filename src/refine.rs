@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::common::{PathStyle, retrieve_denominator, substitute_denominator};
 use crate::walk::{FileRecord, FileStat, WalkOutput};
@@ -147,6 +147,11 @@ fn ensure_parent_directory_records(records: &mut BTreeMap<String, FileRecord>, s
     };
 
     let keys = records.keys().cloned().collect::<Vec<_>>();
+    // Directories already linked into their parent. Once a directory is in
+    // this set, every ancestor above it is linked too, so each key's chain is
+    // walked bottom-up only until it reaches a linked directory. Re-running `ensure_directory_record` for a linked pair
+    // is a no-op, and children are sorted afterwards, so call order is moot.
+    let mut linked: HashSet<String> = HashSet::new();
     for key in keys {
         if key == "/" {
             continue;
@@ -160,16 +165,18 @@ fn ensure_parent_directory_records(records: &mut BTreeMap<String, FileRecord>, s
             continue;
         }
 
-        let mut parent = "/".to_owned();
-        for child in parts.iter().take(parts.len() - 1) {
-            let child = (*child).to_owned();
-            ensure_directory_record(records, &parent, PathBuf::from(&parent), child.clone());
-            if parent == "/" {
-                parent.push_str(&child);
-            } else {
-                parent.push('/');
-                parent.push_str(&child);
+        for depth in (1..parts.len()).rev() {
+            let directory = format!("/{}", parts[..depth].join("/"));
+            if !linked.insert(directory) {
+                break;
             }
+            let parent = format!("/{}", parts[..depth - 1].join("/"));
+            ensure_directory_record(
+                records,
+                &parent,
+                PathBuf::from(&parent),
+                parts[depth - 1].to_owned(),
+            );
         }
     }
 }
@@ -258,9 +265,10 @@ fn refine_with_snapshot_base(
     purge_top_directories(&mut records);
     let entrypoint = canonicalize_or_self(entrypoint.as_ref());
     let snapshot_base = canonicalize_or_self(snapshot_base.as_ref());
+    let mut canonical = CanonicalCache::default();
     if records
         .keys()
-        .any(|file| !inside_root(&snapshot_base, file))
+        .any(|file| !inside_root(&snapshot_base, file, &mut canonical))
     {
         // DECISION: A forced snapshot base is only valid while every walked
         // record stays under it. Some file-entry fixtures resolve dependencies
@@ -312,20 +320,37 @@ fn refine_with_snapshot_base(
 }
 
 fn sort_directory_children_like_pkg(records: &mut BTreeMap<String, FileRecord>) {
-    let snapshot = records.clone();
+    // Directory-ness only depends on `metadata`/`links`, which this pass never
+    // changes, so collect it once instead of cloning every record (file bodies
+    // included) just to look children up while sorting.
+    let directories: HashSet<String> = records
+        .iter()
+        .filter(|(_path, record)| is_directory_record(record))
+        .map(|(path, _record)| path.clone())
+        .collect();
+    let mut child_path = String::new();
     for (directory, record) in records {
         if !record.links {
             continue;
         }
-        record.children.sort_by(|left, right| {
-            let left_is_dir = child_record(&snapshot, directory, left)
-                .is_some_and(is_directory_record)
-                || !left.contains('.');
-            let right_is_dir = child_record(&snapshot, directory, right)
-                .is_some_and(is_directory_record)
-                || !right.contains('.');
-            left_is_dir.cmp(&right_is_dir).then_with(|| left.cmp(right))
-        });
+        // Decorate each child once instead of re-deriving its key on every
+        // comparison. `(is_dir, name)` orders exactly like the pkg comparator:
+        // files before directories, then by name.
+        let mut keyed: Vec<(bool, String)> = std::mem::take(&mut record.children)
+            .into_iter()
+            .map(|child| {
+                child_path.clear();
+                child_path.push_str(directory);
+                if directory != "/" {
+                    child_path.push('/');
+                }
+                child_path.push_str(&child);
+                let is_dir = directories.contains(child_path.as_str()) || !child.contains('.');
+                (is_dir, child)
+            })
+            .collect();
+        keyed.sort();
+        record.children = keyed.into_iter().map(|(_is_dir, child)| child).collect();
         record.children.dedup();
     }
 }
@@ -336,19 +361,6 @@ fn is_directory_record(record: &FileRecord) -> bool {
         .as_ref()
         .is_some_and(|stat| stat.is_directory)
         || record.links
-}
-
-fn child_record<'a>(
-    records: &'a BTreeMap<String, FileRecord>,
-    directory: &str,
-    child: &str,
-) -> Option<&'a FileRecord> {
-    let path = if directory == "/" {
-        format!("/{child}")
-    } else {
-        format!("{directory}/{child}")
-    };
-    records.get(&path)
 }
 
 fn purge_top_directories(records: &mut BTreeMap<PathBuf, FileRecord>) {
@@ -410,9 +422,58 @@ fn canonicalize_or_self(path: &Path) -> PathBuf {
         .unwrap_or_else(|_error| path.to_path_buf())
 }
 
-fn inside_root(root: &Path, path: &Path) -> bool {
-    let path = canonicalize_or_self(path);
+fn inside_root(root: &Path, path: &Path, canonical: &mut CanonicalCache) -> bool {
+    let path = canonical.canonicalize_or_self(path);
     path == root || path.starts_with(root)
+}
+
+/// Memoized `canonicalize` for the per-record snapshot-base check.
+///
+/// Walker records share long directory prefixes, and `fs::canonicalize`
+/// re-resolves every component of every path (one `readlink` per component).
+/// Parent directories are resolved once and cached. When a path's final
+/// component is not a symlink, `realpath(parent/name)` is exactly
+/// `realpath(parent)/name`, so each record costs a single `lstat`.
+#[derive(Default)]
+struct CanonicalCache {
+    directories: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl CanonicalCache {
+    fn canonicalize_or_self(&mut self, path: &Path) -> PathBuf {
+        self.canonicalize(path)
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
+    fn canonicalize(&mut self, path: &Path) -> Option<PathBuf> {
+        let (Some(parent), Some(Component::Normal(name))) =
+            (path.parent(), path.components().next_back())
+        else {
+            return path.canonicalize().ok();
+        };
+        // Only take the fast path when `path` is literally `parent/name`
+        // (no trailing `/.`, trailing separator or doubled separators that
+        // `components()` would silently normalize away).
+        if parent.as_os_str().is_empty() || parent.join(name).as_os_str() != path.as_os_str() {
+            return path.canonicalize().ok();
+        }
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() {
+            return path.canonicalize().ok();
+        }
+        self.canonical_directory(parent)
+            .map(|parent| parent.join(name))
+    }
+
+    fn canonical_directory(&mut self, directory: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.directories.get(directory) {
+            return cached.clone();
+        }
+        let resolved = directory.canonicalize().ok();
+        self.directories
+            .insert(directory.to_path_buf(), resolved.clone());
+        resolved
+    }
 }
 
 fn canonicalize_link_path(path: &Path) -> PathBuf {
@@ -554,5 +615,112 @@ mod tests {
             children: Vec::new(),
             metadata: None,
         }
+    }
+
+    #[test]
+    fn canonical_cache_matches_fs_canonicalize() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("real/nested"))?;
+        fs::write(root.join("real/nested/file.js"), "")?;
+        fs::write(root.join("real/top.js"), "")?;
+
+        let mut candidates = vec![
+            root.join("real/nested/file.js"),
+            root.join("real/top.js"),
+            root.join("real/nested"),
+            root.join("real/nested/missing.js"),
+            root.join("missing/file.js"),
+            root.join("real/nested/../top.js"),
+            root.join("real/./nested/file.js"),
+            PathBuf::from(format!("{}/real/nested/.", root.display())),
+            PathBuf::from(format!("{}/real//top.js", root.display())),
+            PathBuf::from("/"),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("real"), root.join("linked-dir"))?;
+            std::os::unix::fs::symlink(
+                root.join("real/top.js"),
+                root.join("real/nested/linked-file.js"),
+            )?;
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join("real/dangling.js"))?;
+            candidates.extend([
+                root.join("linked-dir/nested/file.js"),
+                root.join("linked-dir/top.js"),
+                root.join("real/nested/linked-file.js"),
+                root.join("linked-dir/nested/linked-file.js"),
+                root.join("real/dangling.js"),
+            ]);
+        }
+
+        let mut cache = CanonicalCache::default();
+        // Twice, so the second pass is served from the directory cache.
+        for _pass in 0..2 {
+            for candidate in &candidates {
+                assert_eq!(
+                    cache.canonicalize_or_self(candidate),
+                    canonicalize_or_self(candidate),
+                    "{}",
+                    candidate.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_parent_directory_records_links_every_ancestor_once() {
+        let mut records = BTreeMap::new();
+        records.insert("/a/b/c.js".to_owned(), file_record("/host/a/b/c.js"));
+        records.insert("/a/b/d.js".to_owned(), file_record("/host/a/b/d.js"));
+        records.insert("/a/e/f/g.js".to_owned(), file_record("/host/a/e/f/g.js"));
+        records.insert("/a".to_owned(), directory_record("/host/a", ["b"]));
+        records.insert("/top.js".to_owned(), file_record("/host/top.js"));
+
+        ensure_parent_directory_records(&mut records, PathStyle::Posix);
+
+        let children = |key: &str| records.get(key).map(|record| record.children.clone());
+        assert_eq!(children("/"), Some(vec!["a".to_owned()]));
+        assert_eq!(children("/a"), Some(vec!["b".to_owned(), "e".to_owned()]));
+        // Leaf files are not linked into their parent by this pass.
+        assert_eq!(children("/a/b"), None);
+        assert_eq!(children("/a/e"), Some(vec!["f".to_owned()]));
+        assert_eq!(children("/a/e/f"), None);
+    }
+
+    #[test]
+    fn sort_directory_children_orders_files_before_directories() {
+        let mut records = BTreeMap::new();
+        records.insert(
+            "/".to_owned(),
+            directory_record(
+                "/host",
+                ["z.js", "lib", "a.js", "dotted.dir", "a.js", "README"],
+            ),
+        );
+        records.insert("/dotted.dir".to_owned(), directory_record("/host/d", []));
+        records.insert("/z.js".to_owned(), file_record("/host/z.js"));
+        records.insert("/a.js".to_owned(), file_record("/host/a.js"));
+        let mut unlinked = file_record("/host/plain");
+        unlinked.children = vec!["b".to_owned(), "a".to_owned()];
+        records.insert("/plain".to_owned(), unlinked);
+
+        sort_directory_children_like_pkg(&mut records);
+
+        let children = |key: &str| records.get(key).map(|record| record.children.clone());
+        assert_eq!(
+            children("/"),
+            Some(
+                ["a.js", "z.js", "README", "dotted.dir", "lib"]
+                    .map(ToOwned::to_owned)
+                    .to_vec()
+            )
+        );
+        // Records without a links store keep their original order.
+        assert_eq!(
+            children("/plain"),
+            Some(vec!["b".to_owned(), "a".to_owned()])
+        );
     }
 }

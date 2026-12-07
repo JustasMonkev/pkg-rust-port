@@ -170,6 +170,8 @@ pub struct PkgConfig {
     pub debug: Option<bool>,
     /// Config-file equivalent of `--compress`.
     pub compress: Option<String>,
+    /// Config-file equivalent of `--compress-level`.
+    pub compress_level: Option<u32>,
     /// Config-file equivalent of `--no-bytecode` (as `bytecode: false`).
     pub bytecode: Option<bool>,
     /// Config-file equivalent of `--no-native-build` (as `nativeBuild: false`).
@@ -184,10 +186,14 @@ pub struct PkgConfig {
     pub sea: Option<bool>,
     /// Config-file equivalent of `--public-packages`.
     pub public_packages: Option<StringOrList>,
+    /// Config-file equivalent of `--public-source-only`.
+    pub public_source_only: Option<bool>,
     /// Config-file equivalent of `--no-dict` (as `noDictionary`).
     pub no_dictionary: Option<StringOrList>,
     /// Config-file equivalent of `--options` (baked v8 options).
     pub options: Option<StringOrList>,
+    /// Config-file equivalent of `--exclude-dev-files`.
+    pub exclude_dev_files: Option<bool>,
 }
 
 /// Config value accepted as either a comma-joined string or a string list.

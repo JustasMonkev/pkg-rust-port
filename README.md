@@ -52,7 +52,9 @@ Common options:
     --out-path <path>        output directory for multiple targets
     --options <options>      comma-separated Node/V8 options to bake into output
     --no-bytecode            skip bytecode payloads when source content is available
--C, --compress <algorithm>   none, gzip, or brotli
+    --public-source-only     drop bytecode for files that already ship their source
+-C, --compress <algorithm>   none, gzip, brotli, or zstd
+    --compress-level <level>  compression level for --compress (see below)
 ```
 
 Examples:
@@ -63,7 +65,112 @@ cargo run -- --target node18-linux-x64 ./index.js
 cargo run -- --target node18-linux,node18-macos,node18-win ./index.js
 cargo run -- --options expose-gc,max-old-space-size=1024 ./index.js
 cargo run -- --compress gzip ./index.js
+cargo run -- --compress zstd --compress-level 19 ./index.js
 ```
+
+## Excluding non-runtime dependency files
+
+Following upstream pkg, every file a dependency lists in its `package.json`
+`files` field is embedded, which often drags in TypeScript declarations,
+source maps, and docs. `--exclude-dev-files` (config: `"excludeDevFiles": true`;
+`--no-exclude-dev-files` overrides the config) is an opt-in, Rust-only switch
+that skips these files. There is no @yao-pkg/pkg equivalent; its `ignore`
+config globs remain available for anything else.
+
+Skipped, when a dependency (not the top-level project) pulls them in only
+through its `files` list:
+
+- TypeScript sources and declarations: `*.ts`, `*.cts`, `*.mts`, `*.tsx`
+  (incl. `*.d.ts`). Node does not run TypeScript under `node_modules`.
+- Source maps and build info: `*.map`, `*.tsbuildinfo`.
+- Markdown (`*.md`, `*.markdown`) and `CHANGELOG`/`CHANGES`/`HISTORY` files
+  that have no extension or end in `.txt`/`.rst`.
+- Anything under `test/`, `tests/`, `__tests__/`, `__mocks__/`, `example/`,
+  `examples/`, `docs/`, `.github/`, `.circleci/`, `.vscode/`, `.idea/`.
+- Editor/lint/CI dotfiles (`.eslintrc*`, `.prettierrc*`, `.editorconfig`,
+  `.npmignore`, `.gitignore`, `.travis.yml`, `.nycrc*`, `.mocharc*`, ...).
+
+Never skipped: files the walker reaches through `require`/`import` detection
+(even inside `test/`), `package.json` files, `.node` addons, license notices
+(`LICENSE`, `LICENCE`, `COPYING`, `NOTICE`; many licenses require them to
+ship with copies), pkg `assets`/`scripts` from any package's config or the
+dictionary, and the top-level project's own files (filter those with
+`ignore`). To keep a skipped file that a dependency reads at runtime, list it
+in the top-level `pkg.assets`. `--debug` prints how many files were skipped.
+
+Because dependency source maps are dropped, `--enable-source-maps` cannot map
+stack frames inside those dependencies (Node falls back to generated
+positions). pkg warns when `--options enable-source-maps` is baked together
+with this option, but it cannot detect `NODE_OPTIONS` set at runtime.
+
+On the reference app (Express, webpack, TypeScript, RxJS, axios, ~5k JS files)
+this saves 8.1 MB (6-7%) without compression and 1.9-2.3 MB (2%) with
+`--compress` (these text files compress well).
+
+## Source-only public packages (`--public-source-only`)
+
+Like upstream pkg, by default a JavaScript file whose source is disclosed
+anyway is stored twice: as source and as V8 bytecode. That covers public
+(permissively licensed) packages, packages with a built-in or custom
+dictionary entry, and JavaScript listed in a dependency's `package.json`
+`files`. At runtime the bytecode is used to load the module faster. The
+source is what `Function.prototype.toString`, `fs.readFileSync(__filename)`
+and error source lines see, and V8 falls back to it if it rejects the
+bytecode cache.
+
+`--public-source-only` (config key `"publicSourceOnly": true`; it is off by
+default, and `--no-public-source-only` overrides the config) keeps only the
+source for those files, exactly as `--no-bytecode` would ship them. Files
+shipped as bytecode only (your private code) still get bytecode, so no
+extra source is disclosed. Runtime behavior stays the same. The tradeoff is
+startup time, because the modules are compiled from source.
+
+Measured on a 172-package app (node22-linux-x64):
+
+| build | default | `--public-source-only` |
+| --- | ---: | ---: |
+| uncompressed | 133.9 MB | 111.6 MB (-16.6%) |
+| `-C gzip` | 95.1 MB | 84.5 MB (-11.2%) |
+| `-C zstd` | 95.6 MB | 84.9 MB (-11.2%) |
+| `-C brotli` | 91.8 MB | 82.8 MB (-9.9%) |
+| startup CPU, app loading express, lodash, moment, typescript, axios and rxjs | ~283 ms | ~313-330 ms (+10-17%) |
+
+The reverse (bytecode only for public packages) is not offered. A
+bytecode-only module loses `Function.prototype.toString` source, the line
+numbers in its error stacks, and reads of its own file (which return
+`source-code-not-available`). It also cannot recover when V8 rejects the
+bytecode cache. And it would save less once compressed, because source
+compresses about twice as well as bytecode.
+
+## Compression levels (`--compress-level`)
+
+`--compress-level <n>` (config key `compressLevel`) sets the encoder level
+for every payload stripe. It only changes the payload size and how long
+packaging takes. The produced executable decodes the same way, with the
+target Node's built-in zlib. Zstd stripes record their size, so even level 22
+stays inside Node's default Zstd window limit. pkg rejects a level given
+without `--compress` or outside the algorithm's range. A config level is
+ignored when `--compress None` turns compression off.
+
+| Algorithm | Range | Default |
+| --- | --- | --- |
+| GZip | 1-9 | 6 |
+| Brotli | 0-11 | 11 |
+| Zstd | 1-22 | 3 |
+
+Measured on a 172-package app with 59 MB of payload stripes, on 4 shared
+cores: compressed payload size and end-to-end packaging time. Packaging
+without compression took 1.5 s.
+
+| Setting | Payload | Packaging time |
+| --- | --- | --- |
+| GZip 6 (default) / 9 | 20.4 / 20.3 MB | 2.3 / 2.9 s |
+| Zstd 3 (default) / 6 / 9 / 12 / 19 | 20.8 / 19.7 / 19.5 / 19.3 / 18.5 MB | 1.6 / 1.6 / 1.8 / 2.3 / 7.5 s |
+| Brotli 5 / 9 / 10 / 11 (default) | 18.9 / 18.5 / 17.5 / 17.1 MB | 2.3 / 13.6 / 26 / 52 s |
+
+Zstd 6 is about 1 MB smaller than the default at no measurable extra time.
+Brotli 5 comes close to Zstd 19 in size and is much faster. Brotli 11
+gives the smallest output but takes most of the build time.
 
 ## Targets
 
@@ -79,6 +186,12 @@ Omitted pieces are filled from the host defaults. Base binaries are read from
 `$PKG_CACHE_PATH` or `~/.pkg-cache` using the @yao-pkg/pkg-fetch 3.6 cache layout. Missing
 fetched binaries are downloaded from the pkg-fetch GitHub release and verified
 against the embedded SHA-256 table.
+
+For little-endian ELF64 executable bases (the Linux pkg-fetch binaries), whole
+pages of never-mapped zero padding between load segments are dropped before the
+payload is appended. Virtual addresses and every mapped byte stay the same, so
+the running process is identical; it saves about 1.4 MB per node22 linux-x64
+output.
 
 ## Current Limits
 

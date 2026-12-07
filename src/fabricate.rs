@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 use crate::error::PkgError;
 
@@ -49,9 +50,16 @@ process.stdin.resume();
 const INERT_BAKES: &[&str] = &["--prof", "--v8-options", "--trace-opt", "--trace-deopt"];
 
 /// Process-backed bytecode fabricator state.
+///
+/// The pool retains idle fabricator children per target executable and bakery
+/// flag set. It is safe to share between threads: each fabrication checks a
+/// child out (spawning one when none is idle), so concurrent callers each talk
+/// to their own child process and the pool grows to at most one child per
+/// concurrent caller. A child whose fabrication fails is discarded rather than
+/// returned to the pool, so the next request gets a fresh process.
 #[derive(Debug, Default)]
 pub struct FabricatorPool {
-    children: BTreeMap<FabricatorKey, FabricatorChild>,
+    idle: Mutex<BTreeMap<FabricatorKey, Vec<FabricatorChild>>>,
 }
 
 impl FabricatorPool {
@@ -59,31 +67,61 @@ impl FabricatorPool {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            children: BTreeMap::new(),
+            idle: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Clear any retained fabricator state.
+    /// Clear any retained fabricator state, shutting down idle children.
     pub fn clear(&mut self) {
-        self.children.clear();
+        self.idle
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
-    fn fabricate(&mut self, request: FabricateRequest<'_>) -> Result<Vec<u8>, PkgError> {
+    /// Generate V8 cached bytecode through a pooled fabricator child.
+    ///
+    /// Unlike [`fabricate`], this takes `&self`, so one pool can serve several
+    /// threads at once.
+    pub fn fabricate(&self, request: FabricateRequest<'_>) -> Result<Vec<u8>, PkgError> {
         let key = FabricatorKey::from_request(request)?;
-        if !self.children.contains_key(&key) {
-            let child = FabricatorChild::spawn(&key)?;
-            self.children.insert(key.clone(), child);
+        let mut child = match self.checkout(&key) {
+            Some(child) => child,
+            None => FabricatorChild::spawn(&key)?,
+        };
+        let result = child.fabricate(request);
+        if result.is_ok() {
+            self.checkin(key, child);
         }
-
-        let result = self
-            .children
-            .get_mut(&key)
-            .ok_or_else(|| PkgError::Pack("fabricator child was not retained".to_owned()))?
-            .fabricate(request);
-        if result.is_err() {
-            self.children.remove(&key);
-        }
+        // On failure the child is dropped here, which kills and reaps it.
         result
+    }
+
+    fn checkout(&self, key: &FabricatorKey) -> Option<FabricatorChild> {
+        self.idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(key)
+            .and_then(Vec::pop)
+    }
+
+    fn checkin(&self, key: FabricatorKey, child: FabricatorChild) {
+        self.idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .push(child);
+    }
+
+    #[cfg(test)]
+    fn idle_children(&self) -> usize {
+        self.idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 }
 
@@ -456,6 +494,113 @@ process.stdin.resume();
         assert!(!args.contains("--trace_opt"));
         assert!(!args.contains("--trace-opt"));
 
+        std::fs::remove_dir_all(temp_dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_pool_serves_concurrent_callers() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = test_temp_dir("shared")?;
+        let (executable, _args_log, request_log) = write_framed_fabricator(&temp_dir)?;
+        let pool = FabricatorPool::new();
+        let threads = 4;
+        let per_thread = 6;
+
+        let results = std::thread::scope(|scope| {
+            let handles = (0..threads)
+                .map(|thread| {
+                    let pool = &pool;
+                    let executable = &executable;
+                    scope.spawn(move || {
+                        (0..per_thread)
+                            .map(|index| {
+                                let snap = format!("/snapshot/t{thread}-{index}.js");
+                                let body = format!("body{thread}-{index}");
+                                pool.fabricate(
+                                    FabricateRequest::new(&snap, body.as_bytes())
+                                        .with_executable(executable),
+                                )
+                                .map(|bytes| (bytes, format!("BYTECODE:{snap}:{body}")))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().map_err(|_panic| "worker panicked"))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        for result in results.into_iter().flatten() {
+            let (bytes, expected) = result?;
+            assert_eq!(bytes, expected.as_bytes());
+        }
+
+        // At most one child per concurrent caller, all returned to the pool.
+        let spawns = std::fs::read_to_string(temp_dir.join("spawns.log"))?;
+        let spawned = spawns.lines().count();
+        assert!((1..=threads).contains(&spawned), "spawned {spawned}");
+        assert_eq!(pool.idle_children(), spawned);
+        let requests = std::fs::read_to_string(request_log)?;
+        assert_eq!(requests.lines().count(), threads * per_thread);
+
+        let mut pool = pool;
+        shutdown_fabricators(&mut pool);
+        assert_eq!(pool.idle_children(), 0);
+        std::fs::remove_dir_all(temp_dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_child_is_discarded_and_respawned() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = test_temp_dir("discard")?;
+        let (delegate, _args_log, _request_log) = write_framed_fabricator(&temp_dir)?;
+        // Dies without answering whenever the request mentions "crash".
+        let handler = temp_dir.join("crash-handler.js");
+        std::fs::write(
+            &handler,
+            r#"
+const { spawn } = require('child_process');
+const child = spawn(process.env.DELEGATE, [], { stdio: ['pipe', 'inherit', 'inherit'] });
+process.stdin.on('data', (chunk) => {
+  if (chunk.includes('crash')) process.exit(3);
+  child.stdin.write(chunk);
+});
+"#,
+        )?;
+        let executable = temp_dir.join("crashy-node");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nDELEGATE='{}' exec node '{}'\n",
+                delegate.display(),
+                handler.display()
+            ),
+        )?;
+        make_executable(&executable)?;
+
+        let pool = FabricatorPool::new();
+        let ok = pool.fabricate(
+            FabricateRequest::new("/snapshot/a.js", b"a").with_executable(&executable),
+        )?;
+        assert_eq!(ok, b"BYTECODE:/snapshot/a.js:a");
+        assert_eq!(pool.idle_children(), 1);
+        let crashed = pool.fabricate(
+            FabricateRequest::new("/snapshot/crash.js", b"x").with_executable(&executable),
+        );
+        assert!(crashed.is_err());
+        assert_eq!(pool.idle_children(), 0);
+        let again = pool.fabricate(
+            FabricateRequest::new("/snapshot/b.js", b"b").with_executable(&executable),
+        )?;
+        assert_eq!(again, b"BYTECODE:/snapshot/b.js:b");
+        assert_eq!(pool.idle_children(), 1);
+        let spawns = std::fs::read_to_string(temp_dir.join("spawns.log"))?;
+        assert_eq!(spawns.lines().count(), 2);
+
+        drop(pool);
         std::fs::remove_dir_all(temp_dir)?;
         Ok(())
     }

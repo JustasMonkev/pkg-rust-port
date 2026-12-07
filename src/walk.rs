@@ -1,23 +1,28 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::common::{AliasKind, StoreKind};
 use crate::config::{PackageJson, PackageJsonError};
-use crate::detect::{DetectionKind, detect};
+use crate::detect::{DetectedUse, DetectionKind, detect};
 use crate::dictionary::{
     DictionaryEntry, DictionaryLog, active_dependencies, apply_dictionary_entry, lookup_dictionary,
 };
 use crate::error::PkgError;
-use crate::resolve::{ResolveOptions, ResolvedModule, resolve_module_with_metadata};
+use crate::fsx::FsCache;
+use crate::resolve::{ResolveOptions, ResolvedModule, resolve_module_cached};
 
 /// Package metadata carried while the dependency walker expands files.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Marker {
-    package: PackageJson,
+    /// Shared so the many per-task marker clones stay cheap.
+    package: Arc<PackageJson>,
     package_path: Option<PathBuf>,
     activated: bool,
     has_dictionary: bool,
@@ -38,6 +43,10 @@ impl Marker {
     /// ```
     #[must_use]
     pub fn new(package: PackageJson) -> Self {
+        Self::from_shared(Arc::new(package))
+    }
+
+    fn from_shared(package: Arc<PackageJson>) -> Self {
         Self {
             package,
             package_path: None,
@@ -67,10 +76,11 @@ impl Marker {
         }
     }
 
-    fn dependency(package: PackageJson, package_path: impl Into<PathBuf>) -> Self {
+    fn dependency(package: Arc<PackageJson>, package_path: impl Into<PathBuf>) -> Self {
         Self {
+            package_path: Some(package_path.into()),
             top_level: false,
-            ..Self::with_package_path(package, package_path)
+            ..Self::from_shared(package)
         }
     }
 
@@ -146,6 +156,15 @@ pub struct WalkerParams {
     pub no_dictionary: Vec<String>,
     /// Top-level config `ignore` glob patterns; matching files are skipped.
     pub ignore: Vec<String>,
+    /// Drop non-runtime files (TypeScript sources and declarations, source
+    /// maps, Markdown, changelogs, test/example/docs directories, editor and
+    /// CI dotfiles) that dependency packages pull in only through their
+    /// `package.json` `files` list (`--exclude-dev-files`).
+    pub exclude_dev_files: bool,
+    /// Ship JavaScript whose source is disclosed anyway (public and
+    /// dictionary packages, dependency `files` entries) as source only,
+    /// without a duplicate bytecode blob.
+    pub public_source_only: bool,
 }
 
 impl WalkerParams {
@@ -246,6 +265,45 @@ impl WalkerParams {
         S: Into<String>,
     {
         self.ignore = patterns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Drop non-runtime files that dependencies list in `package.json`
+    /// `files` (`--exclude-dev-files`).
+    ///
+    /// Files reached through `require`/`import` detection, `package.json`
+    /// files, `.node` addons, `LICENSE`-style notices, pkg `assets`/`scripts`,
+    /// and the top-level project's own files are never dropped.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let params = pkg_rust::WalkerParams::new().with_exclude_dev_files(true);
+    /// assert!(params.exclude_dev_files);
+    /// ```
+    #[must_use]
+    pub fn with_exclude_dev_files(mut self, exclude: bool) -> Self {
+        self.exclude_dev_files = exclude;
+        self
+    }
+
+    /// Ship files that would get both source and bytecode as source only.
+    ///
+    /// Public packages, packages with a dictionary entry and JavaScript
+    /// listed in a dependency's `files` disclose their source next to the V8
+    /// bytecode by default. With this option such files keep only the source
+    /// (`STORE_CONTENT`), exactly as `--no-bytecode` would ship them; files
+    /// shipped as bytecode only (private code) keep their bytecode.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let params = pkg_rust::WalkerParams::new().with_public_source_only(true);
+    /// assert!(params.public_source_only);
+    /// ```
+    #[must_use]
+    pub fn with_public_source_only(mut self, source_only: bool) -> Self {
+        self.public_source_only = source_only;
         self
     }
 }
@@ -438,6 +496,14 @@ pub enum PackageWarning {
         /// Requested module/path alias.
         alias: String,
     },
+    /// `--exclude-dev-files` skipped non-runtime files from dependency
+    /// `files` lists (debug-only summary).
+    ExcludedDevFiles {
+        /// Number of files skipped.
+        count: usize,
+        /// Total size of the skipped files in bytes.
+        bytes: u64,
+    },
 }
 
 impl PackageWarning {
@@ -492,6 +558,9 @@ impl PackageWarning {
                 format!("Malformed requirement for '{alias}'")
             }
             Self::CannotFindModule { alias } => format!("Cannot find module '{alias}'"),
+            Self::ExcludedDevFiles { count, bytes } => format!(
+                "--exclude-dev-files skipped {count} non-runtime dependency files ({bytes} bytes)"
+            ),
         }
     }
 
@@ -517,7 +586,7 @@ impl PackageWarning {
             | Self::EsmTransform { .. }
             | Self::BytecodeFallbackToSource { .. } => false,
             Self::CannotResolve { debug, .. } | Self::MalformedRequirement { debug, .. } => *debug,
-            Self::CannotFindModule { .. } => true,
+            Self::CannotFindModule { .. } | Self::ExcludedDevFiles { .. } => true,
         }
     }
 }
@@ -591,9 +660,121 @@ struct WalkerState {
     public_packages: Vec<String>,
     no_dictionary: Vec<String>,
     ignore: Vec<String>,
+    exclude_dev_files: bool,
+    excluded_dev_files: (usize, u64),
     custom_dictionaries: BTreeMap<String, DictionaryEntry>,
     activated_packages: BTreeSet<PathBuf>,
     patches: BTreeMap<PathBuf, Vec<PatchOp>>,
+    /// Filesystem probe memo; the tree is assumed static for one walk.
+    fs: FsCache,
+    /// Memoized `(basedir, alias)` resolutions (errors as their message).
+    resolutions: HashMap<(OsString, String), Result<ResolvedModule, String>>,
+    /// Blob bodies analyzed ahead of their FIFO turn.
+    blob_prefetch: HashMap<PathBuf, PreparedBlob>,
+    /// Content bytes read ahead of their FIFO turn (unpatched).
+    content_prefetch: HashMap<PathBuf, std::io::Result<Vec<u8>>>,
+    /// Worker pool for prefetching, created on first use.
+    pool: Option<rayon::ThreadPool>,
+    /// Whether to prefetch at all (disabled only by parity tests).
+    prefetch: bool,
+    /// `--public-source-only`: drop bytecode from files that ship source.
+    public_source_only: bool,
+}
+
+/// Stack size for prefetch workers, matching a typical main-thread stack so
+/// recursive parsing behaves like the sequential walk.
+const PREFETCH_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// File-content-only work for one blob or content task.
+enum PrefetchJob {
+    Blob {
+        file: PathBuf,
+        patch: Option<Vec<PatchOp>>,
+    },
+    Content(PathBuf),
+}
+
+enum Prefetched {
+    Blob {
+        file: PathBuf,
+        prepared: PreparedBlob,
+    },
+    Content {
+        file: PathBuf,
+        body: std::io::Result<Vec<u8>>,
+    },
+}
+
+impl PrefetchJob {
+    fn run(self) -> Prefetched {
+        match self {
+            Self::Blob { file, patch } => {
+                let body = prepare_blob(&file, patch.as_deref());
+                Prefetched::Blob {
+                    file,
+                    prepared: PreparedBlob { patch, body },
+                }
+            }
+            Self::Content(file) => {
+                let body = fs::read(&file);
+                Prefetched::Content { file, body }
+            }
+        }
+    }
+}
+
+/// A blob body prepared with a specific patch set.
+struct PreparedBlob {
+    /// Patch ops applied while preparing; must match at consumption time.
+    patch: Option<Vec<PatchOp>>,
+    body: Result<BlobBody, PkgError>,
+}
+
+/// Blob source after patching, BOM/shebang stripping, and ESM transform,
+/// plus its detection results.
+struct BlobBody {
+    body: String,
+    esm_warning: Option<String>,
+    was_transformed: bool,
+    detections: Result<Vec<DetectedUse>, PkgError>,
+}
+
+/// Read and analyze one blob. Pure in the file contents, so it may run on
+/// any thread ahead of the blob's FIFO turn.
+fn prepare_blob(file: &Path, patch: Option<&[PatchOp]>) -> Result<BlobBody, PkgError> {
+    let mut body = read_to_string(file)?;
+    if let Some(patch) = patch {
+        apply_patch_ops(&mut body, patch);
+    }
+    let mut body = strip_bom_and_shebang(&body);
+    let mut esm_warning = None;
+    let mut was_transformed = false;
+    // yao-pkg walker: ESM blobs are transformed to CommonJS before
+    // detection and bytecode compilation; transformed `.mjs` records are
+    // marked so the packer renames their snapshots to `.js`.
+    if crate::esm::is_esm_file(file) {
+        let transform = crate::esm::transform_esm_to_cjs(&body, file);
+        esm_warning = transform.warning;
+        if transform.is_transformed {
+            body = transform.code;
+            // BEHAVIOR FIX over yao-pkg: mark every transformed module,
+            // not only `.mjs` files. The flag gates the relative `.mjs`
+            // require-path rewrite in `step_blob`; a transformed
+            // `type: module` `.js` file importing `./dep.mjs` must also be
+            // rewritten to `./dep.js` because the packer renames the
+            // dependency's snapshot. The packer rename itself stays gated on
+            // the `.mjs` snapshot extension, so `.js` snapshots keep their
+            // names.
+            was_transformed = true;
+        }
+    }
+    let detections = detect(&body);
+    Ok(BlobBody {
+        body,
+        esm_warning,
+        was_transformed,
+        detections,
+    })
 }
 
 impl WalkerState {
@@ -613,9 +794,18 @@ impl WalkerState {
             public_packages,
             no_dictionary,
             ignore,
+            exclude_dev_files: false,
+            excluded_dev_files: (0, 0),
             custom_dictionaries,
             activated_packages: BTreeSet::new(),
             patches: BTreeMap::new(),
+            fs: FsCache::default(),
+            resolutions: HashMap::new(),
+            blob_prefetch: HashMap::new(),
+            content_prefetch: HashMap::new(),
+            pool: None,
+            prefetch: true,
+            public_source_only: false,
         }
     }
 
@@ -634,13 +824,139 @@ impl WalkerState {
                 file: task.file.clone(),
                 store: task.store,
             });
+            self.prefetch_for(&task);
             self.step(task)?;
+        }
+        let (count, bytes) = self.excluded_dev_files;
+        if count > 0 {
+            self.output
+                .warnings
+                .push(PackageWarning::ExcludedDevFiles { count, bytes });
+        }
+        if self.public_source_only {
+            self.drop_duplicate_bytecode();
         }
         Ok(self.output)
     }
 
+    /// `--public-source-only`: files that ship both their source and their
+    /// bytecode keep only the source. The blob step still ran for them
+    /// (patches, BOM/shebang stripping, ESM transform and dependency
+    /// detection happen there, and its body is the one the content store
+    /// ships), so only the bytecode store is dropped, as `--no-bytecode`
+    /// does in the packer. Bytecode-only files are untouched.
+    fn drop_duplicate_bytecode(&mut self) {
+        for record in self.output.records.values_mut() {
+            if record.blob && record.content {
+                record.blob = false;
+            }
+        }
+    }
+
+    /// Whether a blob task for `file` would read and analyze its body.
+    fn wants_blob_prefetch(&self, file: &Path) -> bool {
+        is_javascript_file(file)
+            && !self.blob_prefetch.contains_key(file)
+            && !self
+                .output
+                .records
+                .get(file)
+                .is_some_and(|record| record.blob)
+            && !self.is_ignored(file)
+    }
+
+    /// Whether a content task for `file` would read its bytes.
+    fn wants_content_prefetch(&self, file: &Path) -> bool {
+        !(is_dot_node(file) && !self.patches.contains_key(file))
+            && !self.content_prefetch.contains_key(file)
+            && !self.blob_prefetch.contains_key(file)
+            && !self
+                .output
+                .records
+                .get(file)
+                .is_some_and(|record| record.content || (record.blob && record.body.is_some()))
+            && !self.is_ignored(file)
+    }
+
+    /// When `task` needs file bytes that were not prefetched yet, prefetch
+    /// them together with every other queued blob/content task's bytes.
+    ///
+    /// Prefetching only covers work that depends on nothing but the file
+    /// contents (read, patch, BOM/shebang strip, ESM transform, detection);
+    /// results are consumed in FIFO order by `step_blob`/`step_content`, so
+    /// records, warnings, and errors come out exactly as in a sequential walk.
+    /// A speculative result that ends up unused is simply dropped.
+    fn prefetch_for(&mut self, task: &Task) {
+        if !self.prefetch {
+            return;
+        }
+        let needed = match task.store {
+            StoreKind::Blob => self.wants_blob_prefetch(&task.file),
+            StoreKind::Content => self.wants_content_prefetch(&task.file),
+            StoreKind::Links | StoreKind::Stat => false,
+        };
+        if !needed {
+            return;
+        }
+
+        let mut blob_files = BTreeSet::new();
+        let mut content_files = BTreeSet::new();
+        for queued in std::iter::once(task).chain(self.tasks.iter()) {
+            if queued.store == StoreKind::Blob && self.wants_blob_prefetch(&queued.file) {
+                blob_files.insert(queued.file.clone());
+            }
+        }
+        for queued in std::iter::once(task).chain(self.tasks.iter()) {
+            if queued.store == StoreKind::Content
+                && !blob_files.contains(&queued.file)
+                && self.wants_content_prefetch(&queued.file)
+            {
+                content_files.insert(queued.file.clone());
+            }
+        }
+
+        let mut jobs = Vec::with_capacity(blob_files.len() + content_files.len());
+        for file in blob_files {
+            let patch = self.patches.get(&file).cloned();
+            jobs.push(PrefetchJob::Blob { file, patch });
+        }
+        jobs.extend(content_files.into_iter().map(PrefetchJob::Content));
+
+        let results = self.run_prefetch(jobs);
+        for result in results {
+            match result {
+                Prefetched::Blob { file, prepared } => {
+                    self.blob_prefetch.insert(file, prepared);
+                }
+                Prefetched::Content { file, body } => {
+                    self.content_prefetch.insert(file, body);
+                }
+            }
+        }
+    }
+
+    fn run_prefetch(&mut self, jobs: Vec<PrefetchJob>) -> Vec<Prefetched> {
+        use rayon::prelude::*;
+
+        if jobs.len() > 1 && self.pool.is_none() {
+            // Workers get a main-thread-sized stack: the parsers recurse on
+            // deeply nested sources. Without a pool, run sequentially.
+            self.pool = rayon::ThreadPoolBuilder::new()
+                .stack_size(PREFETCH_STACK_SIZE)
+                .thread_name(|index| format!("pkg-walk-{index}"))
+                .build()
+                .ok();
+        }
+        match self.pool.as_ref() {
+            Some(pool) if jobs.len() > 1 => {
+                pool.install(|| jobs.into_par_iter().map(PrefetchJob::run).collect())
+            }
+            _ => jobs.into_iter().map(PrefetchJob::run).collect(),
+        }
+    }
+
     fn step(&mut self, mut task: Task) -> Result<(), PkgError> {
-        self.ensure_record(task.file.clone());
+        self.ensure_record(&task.file);
         self.append(task.file.clone(), StoreKind::Stat, task.marker.clone());
 
         if self.should_activate_marker(&mut task.marker) {
@@ -684,7 +1000,7 @@ impl WalkerState {
         let Some(package_path) = marker.package_path.as_deref() else {
             return true;
         };
-        let package_path = canonicalize_or_self(package_path);
+        let package_path = canonicalize_or_self(&mut self.fs, package_path);
         if !self.activated_packages.insert(package_path) {
             marker.activated = true;
             return false;
@@ -698,7 +1014,7 @@ impl WalkerState {
             && let Some(entry) = self.lookup_dictionary(name)
         {
             self.append_dictionary_logs(marker.package_path.as_deref(), &entry.logs);
-            apply_dictionary_entry(&mut marker.package, &entry);
+            apply_dictionary_entry(Arc::make_mut(&mut marker.package), &entry);
             marker.has_dictionary = true;
         }
 
@@ -752,7 +1068,7 @@ impl WalkerState {
             let Some(ops) = parse_patch_ops(patch_value) else {
                 continue;
             };
-            let path = canonicalize_or_self(&base_dir.join(relative_path));
+            let path = canonicalize_or_self(&mut self.fs, &base_dir.join(relative_path));
             self.patches.insert(path, ops);
         }
     }
@@ -763,7 +1079,8 @@ impl WalkerState {
         };
 
         for deploy_file in deploy_files(&pkg_config.deploy_files) {
-            let Some(source) = contained_deploy_source(base_dir, Path::new(&deploy_file.source))
+            let Some(source) =
+                contained_deploy_source(&mut self.fs, base_dir, Path::new(&deploy_file.source))
             else {
                 continue;
             };
@@ -781,14 +1098,14 @@ impl WalkerState {
         base_dir: &Path,
     ) -> Result<(), PkgError> {
         if let Some(pkg_config) = marker.package.pkg.as_ref() {
-            for script in expand_config_value(&pkg_config.scripts, base_dir)? {
-                if script.is_file() {
+            for script in expand_config_value(&mut self.fs, &pkg_config.scripts, base_dir)? {
+                if self.fs.is_file(&script) {
                     self.append(script, StoreKind::Blob, marker.clone());
                 }
             }
 
-            for asset in expand_config_value(&pkg_config.assets, base_dir)? {
-                if asset.is_file() {
+            for asset in expand_config_value(&mut self.fs, &pkg_config.assets, base_dir)? {
+                if self.fs.is_file(&asset) {
                     self.append(asset, StoreKind::Content, marker.clone());
                 }
             }
@@ -796,8 +1113,22 @@ impl WalkerState {
             return Ok(());
         }
 
-        for file in expand_config_strings(&marker.package.files, base_dir)? {
-            if file.is_file() {
+        // `--exclude-dev-files` only filters dependency `files` entries: the
+        // top-level project's own files and explicit pkg config stay intact.
+        let dev_filter_base = (self.exclude_dev_files && !marker.top_level)
+            .then(|| canonicalize_or_self(&mut self.fs, base_dir));
+        for file in expand_config_strings(&mut self.fs, &marker.package.files, base_dir)? {
+            if self.fs.is_file(&file) {
+                if let Some(package_dir) = dev_filter_base.as_deref()
+                    && file
+                        .strip_prefix(package_dir)
+                        .is_ok_and(|relative| is_dev_file(&path_to_slash_string(relative)))
+                {
+                    let size = fs::metadata(&file).map_or(0, |metadata| metadata.len());
+                    self.excluded_dev_files.0 += 1;
+                    self.excluded_dev_files.1 += size;
+                    continue;
+                }
                 let store = if marker.top_level && is_javascript_file(&file) {
                     StoreKind::Blob
                 } else {
@@ -819,35 +1150,29 @@ impl WalkerState {
             self.append(file.to_path_buf(), StoreKind::Content, marker.clone());
         }
 
-        let mut body = read_to_string(file)?;
-        self.apply_patch(file, &mut body);
-        let mut body = strip_bom_and_shebang(&body);
-        // yao-pkg walker: ESM blobs are transformed to CommonJS before
-        // detection and bytecode compilation; transformed `.mjs` records are
-        // marked so the packer renames their snapshots to `.js`.
-        if crate::esm::is_esm_file(file) {
-            let transform = crate::esm::transform_esm_to_cjs(&body, file);
-            if let Some(message) = transform.warning {
-                self.output
-                    .warnings
-                    .push(PackageWarning::EsmTransform { message });
-            }
-            if transform.is_transformed {
-                body = transform.code;
-                // BEHAVIOR FIX over yao-pkg: mark every transformed module,
-                // not only `.mjs` files. The flag gates the relative `.mjs`
-                // require-path rewrite below; a transformed `type: module`
-                // `.js` file importing `./dep.mjs` must also be rewritten to
-                // `./dep.js` because the packer renames the dependency's
-                // snapshot. The packer rename itself stays gated on the
-                // `.mjs` snapshot extension, so `.js` snapshots keep their
-                // names.
-                self.record_mut(file).was_transformed = true;
-            }
+        let current_patch = self.patches.get(file).map(Vec::as_slice);
+        let prepared = match self.blob_prefetch.remove(file) {
+            // A patch registered after prefetching invalidates the result.
+            Some(prepared) if prepared.patch.as_deref() == current_patch => prepared.body,
+            _ => prepare_blob(file, current_patch),
+        };
+        let BlobBody {
+            body,
+            esm_warning,
+            was_transformed,
+            detections,
+        } = prepared?;
+        if let Some(message) = esm_warning {
+            self.output
+                .warnings
+                .push(PackageWarning::EsmTransform { message });
         }
-        self.record_mut(file).body = Some(body.as_bytes().to_vec());
+        if was_transformed {
+            self.record_mut(file).was_transformed = true;
+        }
+        self.record_mut(file).body = Some(body.into_bytes());
         let mut successful = Vec::new();
-        for detected in detect(&body)? {
+        for detected in detections? {
             match detected.kind {
                 DetectionKind::Successful(derivative) => {
                     successful.push((derivative, detected.trying));
@@ -886,8 +1211,8 @@ impl WalkerState {
                     let Some(parent) = file.parent() else {
                         continue;
                     };
-                    let target = canonicalize_or_join(parent, &derivative.alias);
-                    if target.is_file() {
+                    let target = canonicalize_or_join(&mut self.fs, parent, &derivative.alias);
+                    if self.fs.is_file(&target) {
                         self.append(target, StoreKind::Content, marker.clone());
                     }
                 }
@@ -941,7 +1266,11 @@ impl WalkerState {
             return Ok(());
         }
 
-        let mut body = fs::read(file).map_err(|source| io_error(file, source))?;
+        let body = match self.content_prefetch.remove(file) {
+            Some(body) => body,
+            None => fs::read(file),
+        };
+        let mut body = body.map_err(|source| io_error(file, source))?;
         if let Some(patch) = self.patches.get(file) {
             let mut text = String::from_utf8_lossy(&body).into_owned();
             apply_patch_ops(&mut text, patch);
@@ -951,21 +1280,19 @@ impl WalkerState {
         Ok(())
     }
 
-    fn apply_patch(&self, file: &Path, body: &mut String) {
-        if let Some(patch) = self.patches.get(file) {
-            apply_patch_ops(body, patch);
-        }
-    }
-
     fn step_links(&mut self, directory: &Path) {
-        if !directory.is_dir() {
+        if !self.fs.is_dir(directory) {
             return;
         }
 
+        // Records are ordered component-wise, so every descendant of
+        // `directory` sits in one contiguous run right after it.
         let mut children = self
             .output
             .records
-            .keys()
+            .range::<Path, _>((Bound::Excluded(directory), Bound::Unbounded))
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(directory))
             .filter_map(|path| {
                 (path.parent() == Some(directory))
                     .then(|| path.file_name().and_then(|name| name.to_str()))
@@ -979,7 +1306,7 @@ impl WalkerState {
     }
 
     fn step_stat(&mut self, file: &Path, marker: &Marker) {
-        if let Ok(metadata) = fs::symlink_metadata(file) {
+        if let Some(metadata) = self.fs.symlink_metadata(file) {
             self.record_mut(file).metadata = Some(FileStat {
                 is_file: metadata.is_file(),
                 is_directory: metadata.is_dir(),
@@ -992,7 +1319,7 @@ impl WalkerState {
             if metadata.is_dir() {
                 self.append(file.to_path_buf(), StoreKind::Links, marker.clone());
             } else if let Some(parent) = file.parent()
-                && inside_root(&self.root, parent)
+                && inside_root(&mut self.fs, &self.root, parent)
             {
                 // DECISION: JS walks parent directory links all the way to the host root.
                 // The Rust port bounds this to the package root for deterministic,
@@ -1009,15 +1336,24 @@ impl WalkerState {
         marker: Marker,
         optional: bool,
     ) -> Result<(), PkgError> {
-        let options = ResolveOptions::new(basedir);
-        match resolve_module_with_metadata(alias, &options) {
+        let key = (basedir.as_os_str().to_owned(), alias.to_owned());
+        let resolved = match self.resolutions.get(&key) {
+            Some(resolved) => resolved.clone(),
+            None => {
+                let options = ResolveOptions::new(basedir);
+                let resolved = resolve_module_cached(alias, &options, &mut self.fs);
+                self.resolutions.insert(key, resolved.clone());
+                resolved
+            }
+        };
+        match resolved {
             Ok(ResolvedModule {
                 path: file,
                 package_json,
             }) => {
                 if let Some(package_json) = package_json.as_deref()
                     && let Some(package_marker) =
-                        package_marker_for_file(package_json, &marker, &self.root)?
+                        package_marker_for_file(&mut self.fs, package_json, &marker, &self.root)?
                 {
                     let mut package_marker = package_marker;
                     package_marker.has_dictionary = self.has_dictionary_entry(&package_marker);
@@ -1028,7 +1364,9 @@ impl WalkerState {
                         package_marker,
                     );
                 }
-                if let Some(package_marker) = package_marker_for_file(&file, &marker, &self.root)? {
+                if let Some(package_marker) =
+                    package_marker_for_file(&mut self.fs, &file, &marker, &self.root)?
+                {
                     let mut package_marker = package_marker;
                     package_marker.has_dictionary = self.has_dictionary_entry(&package_marker);
                     package_marker.public = self.is_public_marker(&package_marker);
@@ -1045,8 +1383,10 @@ impl WalkerState {
                 }
                 Ok(())
             }
-            Err(error) => {
-                if let Some(warning) = missing_dependency_main_warning(basedir, alias) {
+            Err(message) => {
+                let error = PkgError::Resolve(message);
+                if let Some(warning) = missing_dependency_main_warning(&mut self.fs, basedir, alias)
+                {
                     if let PackageWarning::MissingMainEntry { package_json, .. } = &warning {
                         self.append_missing_main_package_json(package_json, marker)?;
                     }
@@ -1070,7 +1410,9 @@ impl WalkerState {
         package_json: &Path,
         marker: Marker,
     ) -> Result<(), PkgError> {
-        if let Some(package_marker) = package_marker_for_file(package_json, &marker, &self.root)? {
+        if let Some(package_marker) =
+            package_marker_for_file(&mut self.fs, package_json, &marker, &self.root)?
+        {
             let mut package_marker = package_marker;
             package_marker.has_dictionary = self.has_dictionary_entry(&package_marker);
             self.append(
@@ -1104,40 +1446,46 @@ impl WalkerState {
     }
 
     fn append(&mut self, file: PathBuf, store: StoreKind, marker: Marker) {
-        if matches!(
+        let target = if matches!(
             store,
             StoreKind::Blob | StoreKind::Content | StoreKind::Links
-        ) && is_symlink(&file)
-            && let Some(real_file) = canonicalize(&file)
+        ) && self.fs.is_symlink(&file)
+            && let Some(real_file) = self.fs.canonicalize(&file)
         {
-            let link_file = normalize_symlink_path(&file);
+            let link_file = normalize_symlink_path(&mut self.fs, &file);
             self.output
                 .symlinks
                 .entry(link_file)
                 .or_insert(real_file.clone());
-            self.ensure_record(real_file.clone());
-            self.tasks.push_back(Task {
-                file: real_file,
-                store,
-                marker,
-            });
+            real_file
+        } else {
+            self.fs.canonicalize(&file).unwrap_or(file)
+        };
+
+        // Stores are never un-set, so a task for an already completed
+        // `(file, store)` would be popped and skipped without any effect.
+        if self
+            .output
+            .records
+            .get(&target)
+            .is_some_and(|record| record.has_store(store))
+        {
             return;
         }
-
-        let normalized = canonicalize(&file).unwrap_or(file);
-        self.ensure_record(normalized.clone());
+        self.ensure_record(&target);
         self.tasks.push_back(Task {
-            file: normalized,
+            file: target,
             store,
             marker,
         });
     }
 
-    fn ensure_record(&mut self, file: PathBuf) {
-        self.output
-            .records
-            .entry(file.clone())
-            .or_insert_with(|| FileRecord::new(file));
+    fn ensure_record(&mut self, file: &Path) {
+        if !self.output.records.contains_key(file) {
+            self.output
+                .records
+                .insert(file.to_path_buf(), FileRecord::new(file.to_path_buf()));
+        }
     }
 
     fn record_mut(&mut self, file: &Path) -> &mut FileRecord {
@@ -1195,7 +1543,11 @@ impl WalkerState {
     }
 }
 
-fn missing_dependency_main_warning(basedir: &Path, alias: &str) -> Option<PackageWarning> {
+fn missing_dependency_main_warning(
+    fs: &mut FsCache,
+    basedir: &Path,
+    alias: &str,
+) -> Option<PackageWarning> {
     if alias.ends_with("/package.json") || alias.starts_with('.') || Path::new(alias).is_absolute()
     {
         return None;
@@ -1205,8 +1557,7 @@ fn missing_dependency_main_warning(basedir: &Path, alias: &str) -> Option<Packag
         .join("node_modules")
         .join(alias)
         .join("package.json");
-    let body = fs::read_to_string(&package_json).ok()?;
-    let package = PackageJson::parse(&body).ok()?;
+    let package = fs.package_json(&package_json).ok()?.ok()?;
     if package.main.is_some() {
         return None;
     }
@@ -1238,12 +1589,22 @@ pub fn walk(
     addition: Option<PathBuf>,
     params: WalkerParams,
 ) -> Result<WalkOutput, PkgError> {
-    let entrypoint = entrypoint.as_ref().to_path_buf();
+    walk_with_prefetch(marker, entrypoint.as_ref(), addition, params, true)
+}
+
+fn walk_with_prefetch(
+    marker: Marker,
+    entrypoint: &Path,
+    addition: Option<PathBuf>,
+    params: WalkerParams,
+    prefetch: bool,
+) -> Result<WalkOutput, PkgError> {
+    let entrypoint = entrypoint.to_path_buf();
     let root = params
         .root
         .as_deref()
-        .map(canonicalize_or_self)
-        .or_else(|| entrypoint.parent().map(canonicalize_or_self))
+        .or_else(|| entrypoint.parent())
+        .map(|root| canonicalize(root).unwrap_or_else(|| root.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
     let custom_dictionaries = if params.no_dictionary.first().is_some_and(|name| name == "*") {
@@ -1251,6 +1612,7 @@ pub fn walk(
     } else {
         custom_dictionaries_from_marker(&marker)
     };
+    let exclude_dev_files = params.exclude_dev_files;
     let mut state = WalkerState::new(
         root,
         params.public_toplevel,
@@ -1259,9 +1621,13 @@ pub fn walk(
         params.ignore,
         custom_dictionaries,
     );
+    state.prefetch = prefetch;
+    state.exclude_dev_files = exclude_dev_files;
+    state.public_source_only = params.public_source_only;
     state.append(entrypoint, StoreKind::Blob, marker.clone());
     if let Some(addition) = addition {
-        state.append(canonicalize_or_self(&addition), StoreKind::Content, marker);
+        let addition = canonicalize_or_self(&mut state.fs, &addition);
+        state.append(addition, StoreKind::Content, marker);
     }
     state.walk()
 }
@@ -1416,7 +1782,7 @@ fn is_public_license(license: &str) -> bool {
     )
 }
 
-fn contained_deploy_source(base_dir: &Path, source: &Path) -> Option<PathBuf> {
+fn contained_deploy_source(fs: &mut FsCache, base_dir: &Path, source: &Path) -> Option<PathBuf> {
     let mut relative = PathBuf::new();
     for component in source.components() {
         match component {
@@ -1431,13 +1797,19 @@ fn contained_deploy_source(base_dir: &Path, source: &Path) -> Option<PathBuf> {
     }
 
     let source = base_dir.join(relative);
-    inside_root(base_dir, &source).then_some(source)
+    inside_root(fs, base_dir, &source).then_some(source)
 }
 
-fn expand_config_value(value: &Value, base_dir: &Path) -> Result<Vec<PathBuf>, PkgError> {
+fn expand_config_value(
+    fs: &mut FsCache,
+    value: &Value,
+    base_dir: &Path,
+) -> Result<Vec<PathBuf>, PkgError> {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => Ok(Vec::new()),
-        Value::String(pattern) => expand_config_strings(std::slice::from_ref(pattern), base_dir),
+        Value::String(pattern) => {
+            expand_config_strings(fs, std::slice::from_ref(pattern), base_dir)
+        }
         Value::Array(patterns) => {
             let mut strings = Vec::new();
             for pattern in patterns {
@@ -1445,22 +1817,30 @@ fn expand_config_value(value: &Value, base_dir: &Path) -> Result<Vec<PathBuf>, P
                     strings.push(pattern.to_owned());
                 }
             }
-            expand_config_strings(&strings, base_dir)
+            expand_config_strings(fs, &strings, base_dir)
         }
     }
 }
 
-fn expand_config_strings(patterns: &[String], base_dir: &Path) -> Result<Vec<PathBuf>, PkgError> {
+fn expand_config_strings(
+    fs: &mut FsCache,
+    patterns: &[String],
+    base_dir: &Path,
+) -> Result<Vec<PathBuf>, PkgError> {
     let mut files = Vec::new();
     for pattern in patterns {
-        files.extend(expand_pattern(pattern, base_dir)?);
+        files.extend(expand_pattern(fs, pattern, base_dir)?);
     }
     files.sort();
     files.dedup();
     Ok(files)
 }
 
-fn expand_pattern(pattern: &str, base_dir: &Path) -> Result<Vec<PathBuf>, PkgError> {
+fn expand_pattern(
+    fs: &mut FsCache,
+    pattern: &str,
+    base_dir: &Path,
+) -> Result<Vec<PathBuf>, PkgError> {
     let Some(pattern) = normalized_config_pattern(pattern) else {
         // DECISION: current Rust parity fixtures only use positive package config
         // globs. Negated globby patterns need an ordered include/exclude matcher,
@@ -1470,16 +1850,16 @@ fn expand_pattern(pattern: &str, base_dir: &Path) -> Result<Vec<PathBuf>, PkgErr
 
     if !pattern.contains('*') {
         let pattern_path = base_dir.join(pattern);
-        let base_dir = canonicalize_or_self(base_dir);
-        return if pattern_path.is_file() {
-            let file = canonicalize_or_self(&pattern_path);
+        let base_dir = canonicalize_or_self(fs, base_dir);
+        return if fs.is_file(&pattern_path) {
+            let file = canonicalize_or_self(fs, &pattern_path);
             if file.starts_with(&base_dir) {
                 Ok(vec![file])
             } else {
                 Ok(Vec::new())
             }
-        } else if pattern_path.is_dir() {
-            Ok(collect_files_recursive(&pattern_path)?
+        } else if fs.is_dir(&pattern_path) {
+            Ok(collect_files_recursive(fs, &pattern_path)?
                 .into_iter()
                 .filter(|file| file.starts_with(&base_dir))
                 .collect())
@@ -1488,10 +1868,10 @@ fn expand_pattern(pattern: &str, base_dir: &Path) -> Result<Vec<PathBuf>, PkgErr
         };
     }
 
-    let base_dir = canonicalize_or_self(base_dir);
+    let base_dir = canonicalize_or_self(fs, base_dir);
     let search_root = base_dir.join(static_pattern_prefix(pattern));
     let mut files = Vec::new();
-    for file in collect_files_recursive(&search_root)? {
+    for file in collect_files_recursive(fs, &search_root)? {
         let Ok(relative) = file.strip_prefix(&base_dir) else {
             continue;
         };
@@ -1566,26 +1946,109 @@ fn normalized_config_pattern(pattern: &str) -> Option<&str> {
     Some(normalized)
 }
 
-fn collect_files_recursive(directory: &Path) -> Result<Vec<PathBuf>, PkgError> {
+/// Package-relative directory names (case-insensitive) whose contents
+/// `--exclude-dev-files` drops from dependency `files` lists.
+const DEV_DIRECTORIES: &[&str] = &[
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "example",
+    "examples",
+    "docs",
+    ".github",
+    ".circleci",
+    ".vscode",
+    ".idea",
+];
+
+/// Editor, lint, and CI dotfiles (case-insensitive basename prefixes).
+const DEV_DOTFILE_PREFIXES: &[&str] = &[
+    ".editorconfig",
+    ".eslintrc",
+    ".eslintignore",
+    ".prettierrc",
+    ".prettierignore",
+    ".jshintrc",
+    ".jscsrc",
+    ".gitattributes",
+    ".gitignore",
+    ".gitmodules",
+    ".npmignore",
+    ".travis.yml",
+    ".nycrc",
+    ".mocharc",
+    ".c8rc",
+    ".taprc",
+    ".airtap.yml",
+    ".zuul.yml",
+    ".coveralls.yml",
+    ".codecov.yml",
+];
+
+/// Whether a package-relative path (slash-separated) is a non-runtime file
+/// for `--exclude-dev-files`.
+///
+/// The list is deliberately conservative: TypeScript sources and declarations
+/// (Node refuses to run `.ts` under `node_modules`), source maps, build info,
+/// Markdown, changelogs, test/example/docs directories, and editor/CI
+/// dotfiles. `package.json`, `.node` addons, and license/notice files
+/// (`LICENSE`, `COPYING`, `NOTICE`, ...) are always kept.
+fn is_dev_file(relative: &str) -> bool {
+    let components = pattern_components(relative);
+    let Some((name, directories)) = components.split_last() else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    if name == "package.json" || name.ends_with(".node") {
+        return false;
+    }
+    if directories
+        .iter()
+        .any(|directory| DEV_DIRECTORIES.contains(&directory.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    if DEV_DOTFILE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return true;
+    }
+    let (stem, extension) = match name.split_once('.') {
+        Some((stem, _)) => (stem, name.rsplit_once('.').map_or("", |(_, ext)| ext)),
+        None => (name.as_str(), ""),
+    };
+    if matches!(
+        extension,
+        "ts" | "cts" | "mts" | "tsx" | "map" | "tsbuildinfo" | "md" | "markdown"
+    ) {
+        return true;
+    }
+    matches!(stem, "changelog" | "changes" | "history") && matches!(extension, "" | "txt" | "rst")
+}
+
+fn collect_files_recursive(fs: &mut FsCache, directory: &Path) -> Result<Vec<PathBuf>, PkgError> {
     let mut files = Vec::new();
-    collect_files_recursive_into(directory, &mut files)?;
+    collect_files_recursive_into(fs, directory, &mut files)?;
     files.sort();
     Ok(files)
 }
 
 fn collect_files_recursive_into(
+    fs: &mut FsCache,
     directory: &Path,
     files: &mut Vec<PathBuf>,
 ) -> Result<(), PkgError> {
-    match fs::read_dir(directory) {
+    match std::fs::read_dir(directory) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry.map_err(|source| io_error(directory, source))?;
                 let path = entry.path();
-                if path.is_file() {
-                    files.push(canonicalize_or_self(&path));
-                } else if path.is_dir() {
-                    collect_files_recursive_into(&path, files)?;
+                if fs.is_file(&path) {
+                    files.push(canonicalize_or_self(fs, &path));
+                } else if fs.is_dir(&path) {
+                    collect_files_recursive_into(fs, &path, files)?;
                 }
             }
         }
@@ -1718,30 +2181,25 @@ fn canonicalize(path: &Path) -> Option<PathBuf> {
     path.canonicalize().ok()
 }
 
-fn canonicalize_or_self(path: &Path) -> PathBuf {
-    canonicalize(path).unwrap_or_else(|| path.to_path_buf())
+fn canonicalize_or_self(fs: &mut FsCache, path: &Path) -> PathBuf {
+    fs.canonicalize(path).unwrap_or_else(|| path.to_path_buf())
 }
 
-fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
-fn normalize_symlink_path(path: &Path) -> PathBuf {
+fn normalize_symlink_path(fs: &mut FsCache, path: &Path) -> PathBuf {
     let Some(parent) = path.parent() else {
         return path.to_path_buf();
     };
     let Some(name) = path.file_name() else {
         return path.to_path_buf();
     };
-    canonicalize(parent)
+    fs.canonicalize(parent)
         .map(|parent| parent.join(name))
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn canonicalize_or_join(parent: &Path, alias: &str) -> PathBuf {
-    canonicalize(&parent.join(alias)).unwrap_or_else(|| parent.join(alias))
+fn canonicalize_or_join(fs: &mut FsCache, parent: &Path, alias: &str) -> PathBuf {
+    let joined = parent.join(alias);
+    fs.canonicalize(&joined).unwrap_or(joined)
 }
 
 fn read_to_string(path: &Path) -> Result<String, PkgError> {
@@ -1749,6 +2207,7 @@ fn read_to_string(path: &Path) -> Result<String, PkgError> {
 }
 
 fn package_marker_for_file(
+    fs: &mut FsCache,
     file: &Path,
     current_marker: &Marker,
     root: &Path,
@@ -1756,30 +2215,28 @@ fn package_marker_for_file(
     let current_package_path = current_marker
         .package_path
         .as_deref()
-        .map(canonicalize_or_self);
-    let mut directory = file.parent();
-
-    while let Some(candidate_dir) = directory {
-        let package_path = candidate_dir.join("package.json");
-        if package_path.is_file() {
-            let package_path = canonicalize_or_self(&package_path);
-            // DECISION: Local packages need their package.json for runtime main
-            // resolution, but marker discovery stays bounded to the active walk
-            // root so host ancestor packages do not leak into the bundle.
-            if !inside_root(root, &package_path) {
-                return Ok(None);
-            }
-            if current_package_path.as_ref() == Some(&package_path) {
-                return Ok(None);
-            }
-            let body = read_to_string(&package_path)?;
-            let package = PackageJson::parse(&body).map_err(package_error)?;
-            return Ok(Some(Marker::dependency(package, package_path)));
-        }
-        directory = candidate_dir.parent();
+        .map(|path| canonicalize_or_self(fs, path));
+    let Some(package_path) = file
+        .parent()
+        .and_then(|directory| fs.nearest_package_json(directory))
+    else {
+        return Ok(None);
+    };
+    let package_path = canonicalize_or_self(fs, &package_path);
+    // DECISION: Local packages need their package.json for runtime main
+    // resolution, but marker discovery stays bounded to the active walk
+    // root so host ancestor packages do not leak into the bundle.
+    if !inside_root(fs, root, &package_path) {
+        return Ok(None);
     }
-
-    Ok(None)
+    if current_package_path.as_ref() == Some(&package_path) {
+        return Ok(None);
+    }
+    let package = fs
+        .package_json(&package_path)
+        .map_err(|source| io_error(&package_path, source))?
+        .map_err(package_error_message)?;
+    Ok(Some(Marker::dependency(package, package_path)))
 }
 
 fn io_error(path: &Path, source: std::io::Error) -> PkgError {
@@ -1790,11 +2247,15 @@ fn io_error(path: &Path, source: std::io::Error) -> PkgError {
 }
 
 fn package_error(error: PackageJsonError) -> PkgError {
-    PkgError::Resolve(format!("package marker parse failed: {error}"))
+    package_error_message(error.to_string())
 }
 
-fn inside_root(root: &Path, path: &Path) -> bool {
-    let path = canonicalize(path).unwrap_or_else(|| path.to_path_buf());
+fn package_error_message(message: String) -> PkgError {
+    PkgError::Resolve(format!("package marker parse failed: {message}"))
+}
+
+fn inside_root(fs: &mut FsCache, root: &Path, path: &Path) -> bool {
+    let path = canonicalize_or_self(fs, path);
     path == root || path.starts_with(root)
 }
 
@@ -1881,4 +2342,170 @@ fn is_socket(metadata: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_socket(_metadata: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Marker, WalkOutput, WalkerParams, is_dev_file, walk_with_prefetch};
+    use crate::config::PackageJson;
+    use std::path::{Path, PathBuf};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type WalkResult = Result<WalkOutput, String>;
+
+    fn walk_both(
+        marker: &Marker,
+        entrypoint: &Path,
+        params: &WalkerParams,
+    ) -> (WalkResult, WalkResult) {
+        let run = |prefetch| {
+            walk_with_prefetch(marker.clone(), entrypoint, None, params.clone(), prefetch)
+                .map_err(|error| error.to_string())
+        };
+        (run(false), run(true))
+    }
+
+    /// Parallel prefetching must not change records, symlinks, task order,
+    /// warnings, or errors on any repository fixture.
+    #[test]
+    fn prefetch_matches_sequential_walk_on_fixtures() -> TestResult {
+        // The sequential walk parses on the calling thread; unoptimized swc
+        // needs more than the default 2 MiB test-thread stack.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| compare_fixture_walks().map_err(|error| error.to_string()))?
+            .join()
+            .map_err(|_| "fixture walk thread panicked")??;
+        Ok(())
+    }
+
+    fn compare_fixture_walks() -> TestResult {
+        let mut entrypoints: Vec<PathBuf> = Vec::new();
+        for fixture in std::fs::read_dir("test")? {
+            let fixture = fixture?.path();
+            if !fixture.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&fixture)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|extension| extension == "js") {
+                    entrypoints.push(path);
+                }
+            }
+        }
+        entrypoints.sort();
+        assert!(entrypoints.len() > 20, "expected repository fixtures");
+
+        for entrypoint in &entrypoints {
+            let package_json = entrypoint.with_file_name("package.json");
+            let marker = match std::fs::read_to_string(&package_json)
+                .ok()
+                .and_then(|body| PackageJson::parse(&body).ok())
+            {
+                Some(package) => Marker::with_package_path(package, package_json),
+                None => Marker::new(PackageJson::parse("{}")?),
+            };
+            for params in [
+                WalkerParams::new(),
+                WalkerParams::new()
+                    .with_public_toplevel(true)
+                    .with_public_packages(["*"]),
+            ] {
+                let (sequential, prefetched) = walk_both(&marker, entrypoint, &params);
+                assert_eq!(sequential, prefetched, "{}", entrypoint.display());
+            }
+        }
+        Ok(())
+    }
+
+    /// A dependency's `pkg.patches` is registered when its package marker
+    /// activates, which can happen after the patched file was prefetched; the
+    /// stale prefetch must be discarded so the patch still applies.
+    #[test]
+    fn prefetched_blob_honors_patches_registered_later() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let dep = root.join("node_modules/dep");
+        std::fs::create_dir_all(&dep)?;
+        std::fs::write(root.join("index.js"), "require('dep');\n")?;
+        std::fs::write(
+            dep.join("package.json"),
+            r#"{"name":"dep","main":"index.js","pkg":{"patches":{"index.js":["ORIGINAL","PATCHED"]}}}"#,
+        )?;
+        std::fs::write(dep.join("index.js"), "module.exports = 'ORIGINAL';\n")?;
+
+        let marker = Marker::new(PackageJson::parse("{}")?);
+        let params = WalkerParams::new().with_root(&root);
+        let (sequential, prefetched) = walk_both(&marker, &root.join("index.js"), &params);
+        assert_eq!(sequential, prefetched);
+        let output = prefetched?;
+        let body = output
+            .record(dep.join("index.js"))
+            .and_then(|record| record.body.clone())
+            .ok_or("dependency body missing")?;
+        assert!(String::from_utf8(body)?.contains("PATCHED"));
+        Ok(())
+    }
+
+    #[test]
+    fn dev_file_matcher_drops_non_runtime_files() {
+        for path in [
+            "index.d.ts",
+            "types/index.d.cts",
+            "types/index.d.mts",
+            "types/index.d.ts.map",
+            "dist/axios.min.js.map",
+            "src/index.ts",
+            "src/util.mts",
+            "src/view.tsx",
+            "tsconfig.tsbuildinfo",
+            "README.md",
+            "docs/guide.markdown",
+            "CHANGELOG",
+            "History.txt",
+            "CHANGES.rst",
+            "test/index.js",
+            "lib/tests/fixture.json",
+            "__tests__/a.js",
+            "__mocks__/fs.js",
+            "Examples/demo.js",
+            "docs/api.html",
+            ".github/workflows/ci.yml",
+            ".eslintrc.json",
+            ".npmignore",
+            ".travis.yml",
+            ".editorconfig",
+        ] {
+            assert!(is_dev_file(path), "{path} should be a dev file");
+        }
+    }
+
+    #[test]
+    fn dev_file_matcher_keeps_runtime_files() {
+        for path in [
+            "index.js",
+            "lib/history.js",
+            "lib/changes.js",
+            "dist/cjs/index.cjs",
+            "esm/index.mjs",
+            "schemas/plugin.json",
+            "locale/de.js",
+            "testing/index.js",
+            "lib/testUtils.js",
+            "LICENSE",
+            "LICENSE.txt",
+            "NOTICE.txt",
+            "COPYING",
+            "package.json",
+            "test/package.json",
+            "build/Release/addon.node",
+            "test/addon.node",
+            "data/words.txt",
+            "templates/page.html",
+            ".babelrc",
+            "",
+        ] {
+            assert!(!is_dev_file(path), "{path} should be kept");
+        }
+    }
 }

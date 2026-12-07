@@ -9,8 +9,8 @@ use crate::common::PathStyle;
 use crate::compress::Compression;
 use crate::config::PackageJson;
 use crate::error::PkgError;
-use crate::fetch::PkgFetchCache;
-use crate::package::build_package_with_provider;
+use crate::fetch::{PkgFetchCache, ReusingBinaryProvider};
+use crate::package::{build_package_with_provider, fabricator_for_target};
 use crate::prelude::prelude_template;
 use crate::target::{NodeTarget, Platform, TargetDefaults, output_names, parse_targets};
 use crate::walk::Marker;
@@ -83,6 +83,17 @@ struct Cli {
     #[arg(long = "public-packages", value_name = "public-packages")]
     public_packages: Option<String>,
 
+    /// files that already ship source (public packages) skip their duplicate bytecode
+    #[arg(long = "public-source-only", overrides_with = "no_public_source_only")]
+    public_source_only: bool,
+
+    #[arg(
+        long = "no-public-source-only",
+        hide = true,
+        overrides_with = "public_source_only"
+    )]
+    no_public_source_only: bool,
+
     /// skip bytecode generation and include source files as plain js
     #[arg(long = "no-bytecode", overrides_with = "bytecode")]
     no_bytecode: bool,
@@ -132,19 +143,35 @@ struct Cli {
     #[arg(short = 'C', long = "compress", value_name = "compress")]
     compress: Option<String>,
 
+    /// compression level for --compress: GZip 1-9 (default 6), Brotli 0-11 (default 11), Zstd 1-22 (default 3)
+    #[arg(long = "compress-level", value_name = "level")]
+    compress_level: Option<u32>,
+
     /// (Experimental) compile given file using node's SEA feature. Requires node v22.0.0 or higher on the build host
     #[arg(long = "sea", overrides_with = "no_sea")]
     sea: bool,
 
     #[arg(long = "no-sea", hide = true, overrides_with = "sea")]
     no_sea: bool,
+
+    /// drop non-runtime files (.ts/.d.ts, .map, .md, changelogs, test/example/docs dirs) that dependencies list in package.json "files"
+    #[arg(long = "exclude-dev-files", overrides_with = "no_exclude_dev_files")]
+    exclude_dev_files: bool,
+
+    #[arg(
+        long = "no-exclude-dev-files",
+        hide = true,
+        overrides_with = "exclude_dev_files"
+    )]
+    no_exclude_dev_files: bool,
 }
 
 /// Usage examples appended to the CLI help, mirroring the JS `help.ts` output.
 const CLI_EXAMPLES: &str = "\
-All build-shaping flags above (compress, fallback-to-source, public, public-packages,
-options, bytecode, native-build, no-dict, debug, signature, sea) can also be set in
-the pkg config file (camelCase keys). CLI flags override config values.
+All build-shaping flags above (compress, compress-level, fallback-to-source, public,
+public-packages, public-source-only, options, bytecode, native-build, no-dict, debug,
+signature, sea, exclude-dev-files) can also be set in the pkg config file (camelCase keys).
+CLI flags override config values.
 
 Examples:
 
@@ -168,6 +195,8 @@ Examples:
   $ pkg --compress GZip index.js
 – reduce size further with Zstd (Node.js >= 22.15 required at runtime)
   $ pkg --compress Zstd index.js
+– trade build time for a smaller payload with a higher compression level
+  $ pkg --compress Zstd --compress-level 19 index.js
 – compile the file using node's SEA feature (native injection currently supports Linux targets)
   $ pkg --sea -t node22-linux index.js";
 
@@ -199,6 +228,9 @@ pub struct PackagePlan {
     pub snapshot_base: PathBuf,
     /// Compression algorithm requested for payload stripes.
     pub compression: Compression,
+    /// Explicit compression level (validated against `compression`); `None`
+    /// uses the algorithm's default level.
+    pub compression_level: Option<u32>,
     /// Whether debug diagnostics are enabled (CLI flag or config).
     pub debug: bool,
     /// Whether bytecode generation is enabled.
@@ -219,10 +251,16 @@ pub struct PackagePlan {
     pub public_toplevel: bool,
     /// Dependency package names whose JavaScript source should be disclosed.
     pub public_packages: Vec<String>,
+    /// Whether files that already ship source (public and dictionary
+    /// packages, dependency `files` entries) skip their duplicate bytecode.
+    pub public_source_only: bool,
     /// Built-in dictionary module filenames disabled for this package build.
     pub no_dictionary: Vec<String>,
     /// Top-level config `ignore` glob patterns.
     pub ignore: Vec<String>,
+    /// Whether to drop non-runtime files from dependency `files` lists
+    /// (`--exclude-dev-files`).
+    pub exclude_dev_files: bool,
     /// Command-line options baked into the executable.
     pub bakes: Vec<String>,
     /// Output artifacts in target order.
@@ -332,7 +370,10 @@ where
     let build_thread = std::thread::Builder::new()
         .name("pkg-rust-build".to_owned())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || build_package_with_provider(&plan, &cache, &prelude))
+        .spawn(move || {
+            let provider = ReusingBinaryProvider::new(&cache, reused_base_binaries(&plan));
+            build_package_with_provider(&plan, &provider, &prelude)
+        })
         .map_err(|source| PkgError::Io {
             path: "pkg-rust-build thread".to_owned(),
             source,
@@ -355,6 +396,21 @@ where
         }
     }
     Ok(())
+}
+
+/// Targets whose base binary the build requests twice: with bytecode on, an
+/// output whose fabricator target is the output target itself fetches the
+/// same verified binary again for fabrication.
+fn reused_base_binaries(plan: &PackagePlan) -> Vec<NodeTarget> {
+    if !plan.bytecode {
+        return Vec::new();
+    }
+    plan.outputs
+        .iter()
+        .map(|planned| &planned.target)
+        .filter(|target| fabricator_for_target(target) == **target)
+        .cloned()
+        .collect()
 }
 
 fn parse_cli<I, S>(argv: I) -> Result<Cli, PkgError>
@@ -449,6 +505,17 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         .unwrap_or_else(|| "none".to_owned())
         .parse::<Compression>()
         .map_err(|error| PkgError::Cli(error.to_string()))?;
+    // A config `compressLevel` is ignored when compression ends up disabled
+    // (for example `--compress None` overriding the config); an explicit
+    // `--compress-level` without compression is rejected below.
+    let compression_level = cli.compress_level.or_else(|| {
+        flag_config
+            .and_then(|pkg| pkg.compress_level)
+            .filter(|_| compression != Compression::None)
+    });
+    compression
+        .resolve_level(compression_level)
+        .map_err(|error| PkgError::Cli(error.to_string()))?;
     let debug = resolve_bool(
         cli_bool(cli.debug, cli.no_debug),
         flag_config.and_then(|pkg| pkg.debug),
@@ -479,9 +546,19 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         flag_config.and_then(|pkg| pkg.public),
         false,
     );
+    let public_source_only = resolve_bool(
+        cli_bool(cli.public_source_only, cli.no_public_source_only),
+        flag_config.and_then(|pkg| pkg.public_source_only),
+        false,
+    );
     let sea = resolve_bool(
         cli_bool(cli.sea, cli.no_sea),
         flag_config.and_then(|pkg| pkg.sea),
+        false,
+    );
+    let exclude_dev_files = resolve_bool(
+        cli_bool(cli.exclude_dev_files, cli.no_exclude_dev_files),
+        flag_config.and_then(|pkg| pkg.exclude_dev_files),
         false,
     );
     // Simple SEA can still use flag-only config for a bare entry file (for
@@ -556,7 +633,7 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         reject_zstd_incapable_targets(&targets)?;
     }
     let outputs = plan_outputs(&output_base, &targets, auto_output, &entrypoint)?;
-    let bakes = options_raw
+    let bakes: Vec<String> = options_raw
         .unwrap_or_default()
         .split(',')
         .filter(|option| !option.is_empty())
@@ -567,6 +644,13 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
     let ignore = flag_config
         .map(|pkg| config_value_strings(&pkg.ignore))
         .unwrap_or_default();
+    if exclude_dev_files && bakes.iter().any(|bake| bake == "--enable-source-maps") {
+        notices.push(
+            "> Warning --exclude-dev-files drops dependency source maps (*.map), so \
+             --enable-source-maps cannot map stack frames inside those dependencies"
+                .to_owned(),
+        );
+    }
 
     Ok(PackagePlan {
         input,
@@ -576,6 +660,7 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         root,
         snapshot_base,
         compression,
+        compression_level,
         debug,
         bytecode,
         native_build,
@@ -585,8 +670,10 @@ fn plan_from_cli(cli: Cli) -> Result<PackagePlan, PkgError> {
         sea_enhanced,
         public_toplevel,
         public_packages,
+        public_source_only,
         no_dictionary,
         ignore,
+        exclude_dev_files,
         bakes,
         outputs,
         notices,

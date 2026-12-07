@@ -196,6 +196,48 @@ fn promisify_fixture_runs_when_real_cache_is_configured() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn public_source_only_fixture_runs_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test/test-50-public-source-only");
+    let expected = Command::new("node")
+        .current_dir(&fixture_dir)
+        .arg("test-x-index.js")
+        .output()?;
+    assert!(
+        expected.status.success(),
+        "node oracle failed: {}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    // Default layout (public/`files` sources next to bytecode) and the
+    // source-only layout must both match plain node: Function.toString,
+    // error line numbers and fs reads of the module's own file.
+    for (name, package_args) in [
+        ("public-source-only-default", &[][..]),
+        ("public-source-only", &["--public-source-only"][..]),
+    ] {
+        let Some(package_run) = package_and_run_real_fixture_with_options(
+            name,
+            &fixture_dir,
+            "test-x-index.js",
+            RealFixtureOptions {
+                package_args,
+                ..RealFixtureOptions::success()
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&package_run.run.stdout),
+            String::from_utf8_lossy(&expected.stdout),
+            "{name} stdout differs from node"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn compression_fixture_runs_when_real_cache_is_configured() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture_dir =
@@ -229,6 +271,264 @@ fn compression_fixture_runs_when_real_cache_is_configured() -> Result<(), Box<dy
             );
         }
     }
+    Ok(())
+}
+
+/// Duplicated dependency copies share payload stripes (content-addressed
+/// dedup), stat stripes use the compact `[flags,size,mode]` form and the VFS
+/// manifest is the compact `pkgVfs` expression; every copy must still read,
+/// list and stat exactly as before, with and without compression.
+#[test]
+fn duplicated_dependency_copies_run_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("pkg-rust-dedup-fixture-{}", std::process::id()));
+    let _ignored = fs::remove_dir_all(&fixture_dir);
+    let dep_package = r#"{"name":"dep","version":"2.0.0","main":"index.js"}"#;
+    for name in ["a", "b"] {
+        let package_dir = fixture_dir.join("node_modules").join(name);
+        let dep_dir = package_dir.join("node_modules/dep");
+        fs::create_dir_all(&dep_dir)?;
+        fs::write(
+            package_dir.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0","main":"index.js"}}"#),
+        )?;
+        fs::write(
+            package_dir.join("index.js"),
+            format!("module.exports = '{name}:' + require('dep').value;\n"),
+        )?;
+        fs::write(dep_dir.join("package.json"), dep_package)?;
+        fs::write(
+            dep_dir.join("index.js"),
+            "module.exports = require('./data.json');\n",
+        )?;
+        fs::write(dep_dir.join("data.json"), r#"{"value":"shared"}"#)?;
+    }
+    fs::write(
+        fixture_dir.join("package.json"),
+        r#"{"name":"dedup-app","version":"1.0.0","main":"index.js"}"#,
+    )?;
+    fs::write(
+        fixture_dir.join("index.js"),
+        r#"const fs = require('fs');
+const path = require('path');
+const out = [require('a'), require('b')];
+const dirs = ['a', 'b'].map((name) => path.join(__dirname, 'node_modules', name, 'node_modules', 'dep'));
+for (const dir of dirs) {
+  out.push(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version);
+  out.push(fs.readdirSync(dir).join(','));
+  const file = fs.statSync(path.join(dir, 'package.json'));
+  const folder = fs.lstatSync(dir);
+  out.push([file.isFile(), file.isDirectory(), file.isSymbolicLink(), file.size, typeof file.mode, folder.isFile(), folder.isDirectory()].join(':'));
+}
+out.push(Object.keys(fs.statSync(dirs[0])).join(','));
+fs.stat(path.join(dirs[1], 'package.json'), (error, stat) => {
+  out.push(error ? error.code : [stat.isFile(), stat.size].join(':'));
+  console.log(out.join('\n'));
+});
+"#,
+    )?;
+
+    let size = dep_package.len();
+    let copy = format!(
+        "2.0.0\ndata.json,index.js,package.json\ntrue:false:false:{size}:number:false:true\n"
+    );
+    let expected = format!(
+        "a:shared\nb:shared\n{copy}{copy}size,mode,blksize,blocks,dev,gid,ino,nlink,rdev,uid,atime,mtime,ctime,birthtime,atimeMs,mtimeMs,ctimeMs,birthtimeMs,isBlockDevice,isCharacterDevice,isFile,isDirectory,isSocket,isSymbolicLink,isFIFO\ntrue:{size}\n"
+    );
+    for (name, args) in [
+        ("dedup-none", &[][..]),
+        ("dedup-gzip", &["--compress", "GZip"][..]),
+    ] {
+        let Some(run) = package_and_run_real_fixture_with_options(
+            name,
+            &fixture_dir,
+            "index.js",
+            RealFixtureOptions {
+                package_args: args,
+                ..RealFixtureOptions::success()
+            },
+        )?
+        else {
+            break;
+        };
+        assert_eq!(String::from_utf8_lossy(&run.run.stdout), expected, "{name}");
+    }
+    fs::remove_dir_all(&fixture_dir)?;
+    Ok(())
+}
+
+#[test]
+fn exclude_dev_files_fixture_runs_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    // One packaging only: the walker test covers the default (off) contents,
+    // and extra parallel packagings slow the timing-sensitive fs fixtures.
+    // `enable-source-maps` proves a dropped `.map` does not break startup.
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test/test-90-exclude-dev-files");
+    let Some(package_run) = package_and_run_real_fixture_with_options(
+        "exclude-dev-files",
+        &fixture_dir,
+        ".",
+        RealFixtureOptions {
+            package_args: &["--exclude-dev-files", "--options", "enable-source-maps"],
+            ..RealFixtureOptions::success()
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    assert!(
+        String::from_utf8_lossy(&package_run.package.stdout)
+            .contains("--exclude-dev-files drops dependency source maps")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&package_run.run.stdout),
+        "42 47\n\
+         package.json=true LICENSE=true lib/data.txt=true test/shared.js=true \
+         index.d.ts=false lib/index.js.map=false README.md=false CHANGELOG.md=false \
+         src/index.ts=false test/check.js=false docs/index.html=false\n\
+         notes.md=true\n\
+         runtime data\n"
+    );
+    Ok(())
+}
+
+/// Deterministic asset bytes shared by the Rust writer and the packaged
+/// script (`gen` in the fixture below): `noise` is an LCG stream that does
+/// not compress, anything else repeats a short text.
+fn compression_level_asset(kind: &str, len: usize) -> Vec<u8> {
+    let text = b"pkg compression level ";
+    let mut state = 12_345_u32;
+    (0..len)
+        .map(|index| {
+            if kind == "noise" {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                state.to_be_bytes()[0]
+            } else {
+                text[index % text.len()]
+            }
+        })
+        .collect()
+}
+
+/// Every codec at its extreme and default levels must round-trip packaged
+/// assets (sync, async and fd random access) through the real Node zlib.
+#[test]
+fn compression_levels_round_trip_assets_when_real_cache_is_configured()
+-> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("PKG_RUST_REAL_CACHE").is_none() {
+        eprintln!("skipping real runtime smoke: PKG_RUST_REAL_CACHE is not set");
+        return Ok(());
+    }
+    let fixture_dir =
+        std::env::temp_dir().join(format!("pkg-rust-compress-levels-{}", std::process::id()));
+    let _ignored = fs::remove_dir_all(&fixture_dir);
+    fs::create_dir_all(fixture_dir.join("assets"))?;
+    let cases = [
+        ("empty.txt", "text", 0),
+        ("tiny.txt", "text", 1),
+        ("text.txt", "text", 200_000),
+        ("noise.bin", "noise", 300_000),
+    ];
+    for (name, kind, len) in cases {
+        fs::write(
+            fixture_dir.join("assets").join(name),
+            compression_level_asset(kind, len),
+        )?;
+    }
+    fs::write(
+        fixture_dir.join("package.json"),
+        r#"{"name":"compression-levels","version":"1.0.0","bin":"index.js","pkg":{"assets":"assets/**/*"}}"#,
+    )?;
+    fs::write(
+        fixture_dir.join("index.js"),
+        r#"'use strict';
+const fs = require('fs');
+const path = require('path');
+function gen(kind, n) {
+  const text = 'pkg compression level ';
+  const b = Buffer.alloc(n);
+  let x = 12345;
+  for (let i = 0; i < n; i += 1) {
+    if (kind === 'noise') {
+      x = (Math.imul(x, 1103515245) + 12345) >>> 0;
+      b[i] = x >>> 24;
+    } else {
+      b[i] = text.charCodeAt(i % text.length);
+    }
+  }
+  return b;
+}
+const cases = [['empty.txt', 'text', 0], ['tiny.txt', 'text', 1],
+  ['text.txt', 'text', 200000], ['noise.bin', 'noise', 300000]];
+let pending = cases.length;
+for (const [name, kind, n] of cases) {
+  const p = path.join(__dirname, 'assets', name);
+  const want = gen(kind, n);
+  if (!fs.readFileSync(p).equals(want)) throw new Error('sync mismatch ' + name);
+  if (n > 10) {
+    const fd = fs.openSync(p, 'r');
+    const tail = Buffer.alloc(10);
+    fs.readSync(fd, tail, 0, 10, n - 10);
+    fs.closeSync(fd);
+    if (!tail.equals(want.subarray(n - 10))) throw new Error('fd mismatch ' + name);
+  }
+  fs.readFile(p, (error, got) => {
+    if (error) throw error;
+    if (!got.equals(want)) throw new Error('async mismatch ' + name);
+    pending -= 1;
+    if (pending === 0) console.log('assets-ok ' + cases.length);
+  });
+}
+"#,
+    )?;
+    // Zstd needs a Node >= 22.15 target; older real targets cover the rest.
+    let target = real_target();
+    let zstd_capable = ![
+        "node8", "node10", "node12", "node14", "node16", "node18", "node20",
+    ]
+    .iter()
+    .any(|old| target.starts_with(&format!("{old}-")));
+    // Four small packagings without bytecode (no fabricator processes): the
+    // default GZip/Brotli levels are covered by the compression fixture, and
+    // extra parallel packagings slow the timing-sensitive fs fixtures.
+    let mut variants: Vec<(&str, &[&str])> = vec![
+        ("gzip-9", &["--compress", "GZip", "--compress-level", "9"]),
+        (
+            "brotli-0",
+            &["--compress", "Brotli", "--compress-level", "0"],
+        ),
+    ];
+    if zstd_capable {
+        variants.extend([
+            ("zstd-default", &["--compress", "Zstd"][..]),
+            ("zstd-22", &["--compress", "Zstd", "--compress-level", "22"]),
+        ]);
+    }
+    for (name, codec_args) in variants {
+        let mut args = codec_args.to_vec();
+        args.extend(["--public", "--no-bytecode"]);
+        let Some(package_run) = package_and_run_real_fixture_with_options(
+            &format!("compress-level-{name}"),
+            &fixture_dir,
+            ".",
+            RealFixtureOptions {
+                package_args: &args,
+                ..RealFixtureOptions::success()
+            },
+        )?
+        else {
+            break;
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&package_run.run.stdout),
+            "assets-ok 4\n",
+            "{name}: {}",
+            String::from_utf8_lossy(&package_run.run.stderr)
+        );
+    }
+    fs::remove_dir_all(&fixture_dir)?;
     Ok(())
 }
 
